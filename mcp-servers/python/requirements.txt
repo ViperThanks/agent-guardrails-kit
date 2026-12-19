@@ -1,0 +1,2 @@
+# Official Python SDK for the Model Context Protocol (stdio transport).
+mcp>=1.12,<2

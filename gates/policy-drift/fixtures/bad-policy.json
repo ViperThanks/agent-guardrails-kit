@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "server": "broken-policy",
+  "default_decision": "allow",
+  "tools": {
+    "run_sql": {
+      "risk": "write",
+      "readOnlyHint": true,
+      "allowed_args": ["sql"]
+    }
+  }
+}

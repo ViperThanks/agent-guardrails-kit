@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node / TypeScript
+node_modules/
+dist/
+coverage/
+
+# Local environment & transcripts
+.env
+*.env
+!.env.example
+*.jsonl
+.sessions/
+.DS_Store

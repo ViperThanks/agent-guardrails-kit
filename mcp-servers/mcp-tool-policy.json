@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "server": "repo-inspector",
+  "default_decision": "deny",
+  "tools": {
+    "list_files": {
+      "risk": "read",
+      "readOnlyHint": true,
+      "allowed_args": ["path", "glob"],
+      "arg_limits": {},
+      "output_cap": "200 entries"
+    },
+    "read_file": {
+      "risk": "read",
+      "readOnlyHint": true,
+      "allowed_args": ["path", "start", "end"],
+      "arg_limits": {
+        "start": {"min": 1, "max": 100000},
+        "end": {"min": 1, "max": 400}
+      },
+      "output_cap": "400 lines"
+    },
+    "search_text": {
+      "risk": "read",
+      "readOnlyHint": true,
+      "allowed_args": ["query", "path", "max_results"],
+      "arg_limits": {
+        "max_results": {"min": 1, "max": 50}
+      },
+      "output_cap": "50 matches, 160 chars per line"
+    },
+    "run_sql": {
+      "risk": "write",
+      "readOnlyHint": false,
+      "requires_approval": true,
+      "rate_limit_per_minute": 5,
+      "allowed_args": ["sql"],
+      "output_cap": "20 rows"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "agent-guardrails-mcp-ts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Least-privilege TypeScript MCP server with declarative policy enforcement",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node server.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test tests/guard.test.ts tests/mcp_stdio.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.0"
+  }
+}
