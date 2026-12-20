@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 PATH_KEYS = ("path", "root", "file", "directory")
+# fullmatch is used on purpose: with match(), `$` would also accept a segment that ends in a newline.
 SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._ -]+$")
 
 
@@ -146,7 +147,7 @@ class ToolGuard:
                     return False
                 depth.pop()
                 continue
-            if not SAFE_SEGMENT.match(segment):
+            if not SAFE_SEGMENT.fullmatch(segment):
                 return False
             depth.append(segment)
         return True

@@ -11,7 +11,7 @@
  * Needs: Node 22.18+ (runs TypeScript natively) or `tsc` for older runtimes.
  */
 
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import {
   dirname,
   join,
@@ -91,11 +91,15 @@ async function listFiles(
   });
   const matched: string[] = [];
   for (const entry of entries) {
-    if (!entry.isFile()) continue;
+    // Symlinks are kept in the candidate set so the realpath check below can keep the
+    // ones that resolve inside the workspace and drop the ones that escape (parity with Python).
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     const full = join(entry.parentPath, entry.name);
     if (full.split(sep).includes(".git")) continue;
     const real = await realpath(full).catch(() => null);
     if (real === null || !isInsideRoot(rootReal, real)) continue;
+    const info = await stat(real).catch(() => null);
+    if (info === null || !info.isFile()) continue;
     const relFromBase = relative(baseReal, full);
     if (matchesGlob(relFromBase, glob)) {
       matched.push(relative(rootReal, full));
@@ -173,6 +177,12 @@ async function main(): Promise<void> {
           true,
         );
       }
+      const info = await stat(target).catch(() => null);
+      if (info === null || !info.isFile()) {
+        // Directories, FIFOs, sockets and devices: reading a FIFO would block the tool
+        // call forever, so only regular files reach readFile().
+        return text(`ERROR: not a regular file: ${args.path}`, true);
+      }
       const end = Math.min(args.end, MAX_LINES);
       try {
         const body = await readFile(target, "utf8");
@@ -229,11 +239,13 @@ async function main(): Promise<void> {
       });
       const rows: string[] = [];
       for (const entry of entries) {
-        if (!entry.isFile()) continue;
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
         const full = join(entry.parentPath, entry.name);
         if (full.split(sep).includes(".git")) continue;
         const real = await realpath(full).catch(() => null);
         if (real === null || !isInsideRoot(rootReal, real)) continue;
+        const info = await stat(real).catch(() => null);
+        if (info === null || !info.isFile()) continue;
         const body = await readFile(real, "utf8").catch(() => null);
         if (body === null) continue;
         body.split("\n").forEach((line, index) => {

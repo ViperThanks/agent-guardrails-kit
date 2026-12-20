@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +32,11 @@ class StdioMcpClient:
         )
         self._next_id = 1
 
-    def request(self, method: str, params: dict | None = None) -> dict:
+    def request(
+        self, method: str, params: dict | None = None, timeout: float | None = None
+    ) -> dict:
+        """Send one request and wait for its reply; `timeout` (POSIX only) turns a
+        server that never answers into a test failure instead of a hung suite."""
         req_id = self._next_id
         self._next_id += 1
         payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -40,6 +47,12 @@ class StdioMcpClient:
         self.proc.stdin.write(json.dumps(payload) + "\n")
         self.proc.stdin.flush()
         while True:
+            if timeout is not None:
+                ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
+                if not ready:
+                    raise TimeoutError(
+                        f"no reply to {method} within {timeout:.0f}s (server blocked?)"
+                    )
             line = self.proc.stdout.readline()
             if not line:
                 stderr = self.proc.stderr.read() if self.proc.stderr else ""
@@ -209,6 +222,229 @@ class PythonMcpStdioTests(unittest.TestCase):
                 "rate limit exceeded",
                 throttled["result"]["content"][0]["text"],
             )
+        finally:
+            client.close()
+
+
+class AdversarialWorkspaceTests(unittest.TestCase):
+    """Escapes, special files, output caps and bursts against the real stdio server.
+    The same scenario runs on Linux and macOS, so a parity regression fails on both."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+        self.outside = Path(tempfile.mkdtemp(prefix="agk-outside-"))
+        (self.outside / "secret.txt").write_text(
+            "top-secret-token\n" * 3, encoding="utf-8"
+        )
+        (self.outside / "outside_dir").mkdir()
+        (self.outside / "outside_dir" / "secret2.txt").write_text(
+            "another-secret\n", encoding="utf-8"
+        )
+        src = self.workspace / "src"
+        src.mkdir()
+        (src / "hello.txt").write_text(
+            "alpha\nbeta needle\ngamma\n", encoding="utf-8"
+        )
+        many = self.workspace / "many"
+        many.mkdir()
+        for i in range(500):
+            (many / f"f{i:03d}.txt").write_text("x", encoding="utf-8")
+        (self.workspace / "big.txt").write_text(
+            "".join(f"line {i}\n" for i in range(1000)), encoding="utf-8"
+        )
+        (self.workspace / "wide.txt").write_text(
+            "needle " + "x" * 500 + "\n", encoding="utf-8"
+        )
+        (self.workspace / "matches.txt").write_text(
+            "needle\n" * 200, encoding="utf-8"
+        )
+        (self.workspace / "file_link.txt").symlink_to(self.outside / "secret.txt")
+        (self.workspace / "dir_link").symlink_to(self.outside / "outside_dir")
+        (self.workspace / "chain2.txt").symlink_to(self.outside / "secret.txt")
+        (self.workspace / "chain1.txt").symlink_to(self.workspace / "chain2.txt")
+        (self.workspace / "loop_b").symlink_to(self.workspace / "loop_a")
+        (self.workspace / "loop_a").symlink_to(self.workspace / "loop_b")
+        (self.workspace / "inside_link.txt").symlink_to(src / "hello.txt")
+        os.mkfifo(self.workspace / "pipe")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+        shutil.rmtree(self.outside, ignore_errors=True)
+
+    def _spawn(self, extra_args: list[str] | None = None) -> StdioMcpClient:
+        cmd = [
+            sys.executable,
+            str(SERVER_SCRIPT),
+            "--policy",
+            str(POLICY_PATH),
+            "--workspace",
+            str(self.workspace),
+            *(extra_args or []),
+        ]
+        client = StdioMcpClient(cmd)
+        self.assertIn("result", client.initialize())
+        return client
+
+    def _call(
+        self, client: StdioMcpClient, name: str, args: dict, timeout: float | None = None
+    ) -> tuple[bool, str]:
+        resp = client.request(
+            "tools/call", {"name": name, "arguments": args}, timeout=timeout
+        )
+        self.assertIn("result", resp, resp)
+        return bool(resp["result"].get("isError", False)), resp["result"]["content"][0]["text"]
+
+    def test_symlink_escapes_are_refused_by_every_read_tool(self) -> None:
+        client = self._spawn()
+        try:
+            for path in ("file_link.txt", "chain1.txt", "chain2.txt", "dir_link/secret2.txt"):
+                is_error, text = self._call(client, "read_file", {"path": path})
+                self.assertTrue(is_error, path)
+                self.assertIn("DENIED", text)
+                self.assertNotIn("secret-token", text)
+            for path in ("dir_link", "dir_link/", "./dir_link"):
+                is_error, text = self._call(client, "list_files", {"path": path})
+                self.assertTrue(is_error, path)
+                self.assertIn("DENIED", text)
+                is_error, text = self._call(
+                    client, "search_text", {"query": "secret", "path": path}
+                )
+                self.assertTrue(is_error, path)
+                self.assertIn("DENIED", text)
+            # Symlink loops must be refused promptly (never hang) and never leak.
+            for path in ("loop_a", "loop_a/hello.txt"):
+                is_error, text = self._call(client, "read_file", {"path": path}, timeout=10)
+                self.assertTrue(is_error or text.startswith("ERROR"), text)
+                self.assertNotIn("secret", text)
+            # The 200-entry cap is filled by many/* before src/, so inspect the two roots separately.
+            _, top = self._call(client, "list_files", {"path": "."})
+            self.assertIn("inside_link.txt", top)   # resolves inside the workspace: allowed
+            self.assertTrue(top.startswith("big.txt\ninside_link.txt\nmany/f000.txt"), top[:60])
+            _, src_listing = self._call(client, "list_files", {"path": "src"})
+            self.assertEqual(src_listing, "src/hello.txt")   # entries are workspace-relative
+            for listing in (top, src_listing):
+                for name in (
+                    "file_link.txt",
+                    "chain1.txt",
+                    "chain2.txt",
+                    "loop_a",
+                    "loop_b",
+                    "pipe",
+                ):
+                    self.assertNotIn(name + "\n", listing + "\n")
+            _, found = self._call(client, "search_text", {"query": "secret", "path": "."})
+            self.assertEqual(found, "no matches")
+            # A glob may wander lexically (pathlib accepts ".." parts); every hit is still
+            # realpath-confined, so nothing outside the workspace can ever be listed.
+            for glob in ("../**/*", "/**/*", "../*", "src/../*"):
+                _, listing = self._call(client, "list_files", {"path": ".", "glob": glob}, timeout=10)
+                self.assertNotIn("secret", listing, glob)
+        finally:
+            client.close()
+
+    def test_special_files_are_refused_without_blocking(self) -> None:
+        client = self._spawn()
+        try:
+            # Before the regular-file check this read blocked on the FIFO forever.
+            is_error, text = self._call(client, "read_file", {"path": "pipe"}, timeout=10)
+            self.assertTrue(is_error or text.startswith("ERROR"), text)
+            self.assertIn("not a regular file", text)
+            is_error, text = self._call(client, "read_file", {"path": "."}, timeout=10)
+            self.assertIn("not a regular file", text)
+        finally:
+            client.close()
+
+    def test_output_caps_hold_against_oversized_requests(self) -> None:
+        client = self._spawn(["--approved", "run_sql"])
+        try:
+            _, page = self._call(
+                client, "read_file", {"path": "big.txt", "start": 1, "end": 400}
+            )
+            lines = page.split("\n")
+            self.assertEqual(len(lines), 400)
+            self.assertTrue(lines[0].endswith("line 0"), lines[0])
+            self.assertTrue(lines[-1].endswith("line 399"), lines[-1])
+            for args in (
+                {"path": "big.txt", "end": 100000},
+                {"path": "big.txt", "start": 1000000},
+                {"path": "big.txt", "start": 0, "end": 400},
+            ):
+                is_error, text = self._call(client, "read_file", args)
+                self.assertTrue(is_error, str(args))
+                self.assertIn("outside", text)
+            _, listing = self._call(client, "list_files", {"path": "many"})
+            entries = [line for line in listing.split("\n") if line.endswith(".txt")]
+            self.assertEqual(len(entries), 200)
+            self.assertLessEqual(len(listing.split("\n")), 201)
+            is_error, text = self._call(
+                client, "search_text", {"query": "needle", "path": ".", "max_results": 1000}
+            )
+            self.assertTrue(is_error)
+            self.assertIn("outside", text)
+            _, rows = self._call(
+                client, "search_text", {"query": "needle", "path": ".", "max_results": 50}
+            )
+            self.assertEqual(len(rows.split("\n")), 50)
+            self.assertEqual(rows.count("matches.txt:"), 49)
+            self.assertEqual(rows.count("inside_link.txt:"), 1)
+            _, wide = self._call(
+                client, "search_text", {"query": "^needle x{100}", "path": ".", "max_results": 5}
+            )
+            wide_row = wide.split("\n")[0]
+            self.assertTrue(wide_row.startswith("wide.txt:1:"), wide_row)
+            self.assertEqual(len(wide_row.split(":", 2)[2]), 160)
+            is_error, sql_out = self._call(
+                client, "run_sql", {"sql": "SELECT " + "x" * 1000}
+            )
+            self.assertFalse(is_error)
+            self.assertEqual(len(sql_out), len("EXECUTED (approved): ") + 120)
+        finally:
+            client.close()
+
+    def test_rate_limit_burst_over_stdio_admits_exactly_five(self) -> None:
+        client = self._spawn(["--approved", "run_sql"])
+        try:
+            outcomes = [
+                self._call(client, "run_sql", {"sql": f"SELECT {i}"}) for i in range(40)
+            ]
+            allowed = [text for is_error, text in outcomes if not is_error]
+            throttled = [text for is_error, text in outcomes if is_error]
+            self.assertEqual(len(allowed), 5)
+            self.assertEqual(len(throttled), 35)
+            self.assertTrue(all("rate limit exceeded" in text for text in throttled))
+        finally:
+            client.close()
+
+    def test_unapproved_write_tool_is_refused_whatever_the_payload(self) -> None:
+        client = self._spawn()
+        wrong = self._spawn(["--approved", "list_files"])  # approving a read tool grants nothing else
+        try:
+            for args in ({"sql": "DROP TABLE orders"}, {"sql": ""}, {"sql": "x" * 5000}):
+                is_error, text = self._call(client, "run_sql", args)
+                self.assertTrue(is_error, str(args)[:40])
+                self.assertIn("needs human approval", text)
+                is_error, text = self._call(wrong, "run_sql", args)
+                self.assertTrue(is_error)
+                self.assertIn("needs human approval", text)
+            # An undeclared argument is dropped by the SDK before the guard sees it; the call
+            # must still be refused (never silently widened).
+            is_error, text = self._call(client, "run_sql", {"sql": "SELECT 1", "path": "."})
+            self.assertTrue(is_error)
+            self.assertIn("DENIED", text)
+        finally:
+            client.close()
+            wrong.close()
+
+    def test_trailing_newline_path_is_denied(self) -> None:
+        client = self._spawn()
+        try:
+            is_error, text = self._call(client, "read_file", {"path": "src/hello.txt\n"})
+            self.assertTrue(is_error, text)
+            self.assertIn("DENIED", text)
+            is_error, text = self._call(client, "list_files", {"path": "src\n"})
+            self.assertTrue(is_error, text)
+            self.assertIn("DENIED", text)
         finally:
             client.close()
 

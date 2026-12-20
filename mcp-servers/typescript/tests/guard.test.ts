@@ -76,3 +76,109 @@ describe("ToolGuard (TypeScript)", () => {
     assert.equal(approved.decide("run_sql", { sql: "SELECT 7" }), null);
   });
 });
+
+describe("ToolGuard adversarial parity cases (verified in a Linux clean-room container)", () => {
+  const policy = loadPolicy(POLICY_PATH);
+
+  it("rejects control characters, NUL and newline-terminated segments", () => {
+    for (const bad of [
+      "hello.txt\n",
+      "src/hello.txt\n",
+      "src\n/hello.txt",
+      "src/he\nllo.txt",
+      "src/hello.txt\r",
+      "src/\thello.txt",
+      "src/\0",
+    ]) {
+      assert.equal(pathOk(bad), false, JSON.stringify(bad));
+    }
+  });
+
+  it("denies every traversal spelling but keeps in-workspace normalization", () => {
+    const guard = new ToolGuard(policy);
+    for (const bad of [
+      "..",
+      "../",
+      "../x",
+      "a/../../x",
+      "a/b/../../../x",
+      "./../x",
+      "a/./.././../x",
+      "/",
+      "//x",
+      "src//../..",
+      "~user",
+      "src/~x",
+      "src\\..\\x",
+    ]) {
+      const reason = guard.decide("read_file", { path: bad });
+      assert.ok(reason !== null && reason.includes("escapes the workspace"), bad);
+    }
+    for (const ok of [
+      "src/sub/../app.ts",
+      "./src/app.ts",
+      "src/./app.ts",
+      "a/b/../c/./d.txt",
+      "dir with space/file name.txt",
+      "src/",
+    ]) {
+      assert.equal(guard.decide("read_file", { path: ok }), null, ok);
+    }
+  });
+
+  it("bounds every numeric argument that feeds an output cap", () => {
+    const guard = new ToolGuard(policy);
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["read_file", { path: "a.txt", end: 401 }],
+      ["read_file", { path: "a.txt", end: 1e9 }],
+      ["read_file", { path: "a.txt", start: 0 }],
+      ["read_file", { path: "a.txt", start: 100001 }],
+      ["search_text", { query: "x", max_results: 51 }],
+      ["search_text", { query: "x", max_results: 0 }],
+    ];
+    for (const [tool, args] of cases) {
+      const reason = guard.decide(tool, args);
+      assert.ok(reason !== null && reason.includes("outside"), `${tool} ${JSON.stringify(args)}`);
+    }
+  });
+
+  it("admits exactly the per-minute budget under a burst and recovers after the window", () => {
+    let now = 1000;
+    const approved = new ToolGuard(policy, new Set(["run_sql"]), () => now);
+    const burst = Array.from(
+      { length: 50 },
+      (_, i) => approved.decide("run_sql", { sql: `SELECT ${i}` }) === null,
+    );
+    assert.equal(burst.filter(Boolean).length, 5);
+    assert.equal(burst[4], true);
+    assert.equal(burst[5], false);
+    assert.equal(burst[49], false);
+    now += 61;
+    const again = Array.from(
+      { length: 7 },
+      () => approved.decide("run_sql", { sql: "SELECT x" }) === null,
+    );
+    assert.deepEqual(again, [true, true, true, true, true, false, false]);
+  });
+
+  it("never lets rejected calls or wrong approvals widen the write tool", () => {
+    let now = 1000;
+    const approved = new ToolGuard(policy, new Set(["run_sql"]), () => now);
+    for (let i = 0; i < 100; i += 1) {
+      assert.notEqual(approved.decide("run_sql", { sql: "SELECT 1", extra: 1 }), null);
+    }
+    assert.equal(approved.decide("run_sql", { sql: "SELECT 1" }), null);
+    const wrong = new ToolGuard(policy, new Set(["list_files", "RUN_SQL", "run_sql "]));
+    for (const args of [
+      { sql: "DROP TABLE orders" },
+      { sql: "" },
+      { sql: "SELECT 1", path: "a" },
+      { path: "a" },
+      {},
+    ]) {
+      assert.ok(wrong.decide("run_sql", args) !== null, JSON.stringify(args));
+    }
+    const denied = wrong.decide("run_sql", { sql: "SELECT 1" });
+    assert.ok(denied !== null && denied.includes("needs human approval"));
+  });
+});

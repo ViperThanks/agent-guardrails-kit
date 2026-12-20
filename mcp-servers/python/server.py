@@ -96,6 +96,10 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
         """Return lines START..END of PATH (END is capped at 400)."""
         enforce("read_file", {"path": path, "start": start, "end": end})
         target = _resolve_confined(root, path)
+        if not target.is_file():
+            # Directories, FIFOs, sockets and devices: reading a FIFO would block the
+            # tool call forever, so only regular files reach read_text().
+            return f"ERROR: not a regular file: {path}"
         try:
             lines = target.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError) as exc:

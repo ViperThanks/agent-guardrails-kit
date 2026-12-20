@@ -121,5 +121,124 @@ class ToolGuardTests(unittest.TestCase):
         self.assertTrue(recovered.allowed)
 
 
+class AdversarialGuardTests(unittest.TestCase):
+    """Edge cases raised while proving Linux/macOS parity in a clean-room container."""
+
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.guard = ToolGuard.from_path(POLICY_PATH, clock=self.clock)
+
+    def test_rejects_control_characters_inside_a_segment(self) -> None:
+        # A trailing newline used to slip through: Python's `$` also matches right before a
+        # final "\n", so "hello.txt\n" satisfied ^[...]+$ (the TypeScript guard never did).
+        for bad_path in (
+            "hello.txt\n",
+            "src/hello.txt\n",
+            "src\n/hello.txt",
+            "src/he\nllo.txt",
+            "src/hello.txt\r",
+            "src/\thello.txt",
+        ):
+            decision = self.guard.decide("read_file", {"path": bad_path})
+            self.assertFalse(decision.allowed, repr(bad_path))
+            self.assertIn("escapes the workspace", decision.reason)
+
+    def test_traversal_variants_are_denied(self) -> None:
+        for bad_path in (
+            "..",
+            "../",
+            "../x",
+            "a/../../x",
+            "a/b/../../../x",
+            "./../x",
+            "a/./.././../x",
+            "/",
+            "//x",
+            "src//../..",
+            "~user",
+            "src/~x",
+            "src\\..\\x",
+            "src/\x00",
+        ):
+            decision = self.guard.decide("read_file", {"path": bad_path})
+            self.assertFalse(decision.allowed, repr(bad_path))
+            self.assertIn("escapes the workspace", decision.reason)
+
+    def test_in_workspace_normalization_is_still_allowed(self) -> None:
+        for ok_path in (
+            "src/sub/../app.ts",
+            "./src/app.ts",
+            "src/./app.ts",
+            "a/b/../c/./d.txt",
+            "dir with space/file name.txt",
+            "src/",
+        ):
+            decision = self.guard.decide("read_file", {"path": ok_path})
+            self.assertTrue(decision.allowed, repr(ok_path))
+
+    def test_oversized_range_and_count_arguments_are_denied(self) -> None:
+        cases = [
+            ("read_file", {"path": "a.txt", "end": 401}),
+            ("read_file", {"path": "a.txt", "end": 10**9}),
+            ("read_file", {"path": "a.txt", "start": 0}),
+            ("read_file", {"path": "a.txt", "start": 100001}),
+            ("read_file", {"path": "a.txt", "end": 1.5}),
+            ("read_file", {"path": "a.txt", "end": True}),
+            ("search_text", {"query": "x", "max_results": 51}),
+            ("search_text", {"query": "x", "max_results": 0}),
+        ]
+        for tool, args in cases:
+            decision = self.guard.decide(tool, args)
+            self.assertFalse(decision.allowed, f"{tool} {args}")
+            self.assertIn("outside", decision.reason)
+
+    def test_rate_limit_burst_admits_exactly_the_budget_then_recovers(self) -> None:
+        approved = ToolGuard.from_path(
+            POLICY_PATH, approved={"run_sql"}, clock=self.clock
+        )
+        burst = [
+            approved.decide("run_sql", {"sql": f"SELECT {i}"}).allowed
+            for i in range(50)
+        ]
+        self.assertEqual(burst, [True] * 5 + [False] * 45)
+        self.clock.advance(61.0)
+        again = [
+            approved.decide("run_sql", {"sql": "SELECT x"}).allowed
+            for _ in range(7)
+        ]
+        self.assertEqual(again, [True] * 5 + [False] * 2)
+
+    def test_rejected_calls_do_not_consume_rate_limit_slots(self) -> None:
+        approved = ToolGuard.from_path(
+            POLICY_PATH, approved={"run_sql"}, clock=self.clock
+        )
+        for _ in range(100):
+            rejected = approved.decide("run_sql", {"sql": "SELECT 1", "extra": 1})
+            self.assertFalse(rejected.allowed)
+        sixth = [
+            approved.decide("run_sql", {"sql": "SELECT 1"}).allowed
+            for _ in range(6)
+        ]
+        self.assertEqual(sixth, [True] * 5 + [False])
+
+    def test_write_tool_approval_is_exact(self) -> None:
+        wrong = ToolGuard.from_path(
+            POLICY_PATH, approved={"list_files", "RUN_SQL", "run_sql "}
+        )
+        for args in (
+            {"sql": "DROP TABLE orders"},
+            {"sql": ""},
+            {"sql": "SELECT 1", "path": "a"},
+            {"path": "a"},
+            {},
+        ):
+            decision = wrong.decide("run_sql", args)
+            self.assertFalse(decision.allowed, str(args))
+        refused = wrong.decide("run_sql", {"sql": "SELECT 1"})
+        self.assertIn("needs human approval", refused.reason)
+        right = ToolGuard.from_path(POLICY_PATH, approved={"run_sql"})
+        self.assertTrue(right.decide("run_sql", {"sql": "SELECT 1"}).allowed)
+
+
 if __name__ == "__main__":
     unittest.main()

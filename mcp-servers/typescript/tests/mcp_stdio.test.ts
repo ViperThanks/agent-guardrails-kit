@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import {
+  execFileSync,
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -217,6 +221,226 @@ describe("TypeScript MCP server stdio roundtrip", () => {
       writeClient.close();
       rmSync(workspace, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("TypeScript MCP server adversarial workspace cases", () => {
+  interface CallResult {
+    isError: boolean;
+    text: string;
+  }
+
+  const call = async (
+    client: StdioClient,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<CallResult> => {
+    const resp = await client.request("tools/call", { name, arguments: args });
+    return {
+      isError: Boolean(resp.result?.isError),
+      text: resp.result?.content?.[0]?.text ?? "",
+    };
+  };
+
+  /** Workspace with escapes (file / dir / chained / looped symlinks), a FIFO, a
+   *  in-workspace symlink and oversized inputs for every output cap. */
+  const buildAdversarialWorkspace = (workspace: string, outsideDir: string): void => {
+    mkdirSync(join(workspace, "src"));
+    writeFileSync(
+      join(workspace, "src", "hello.txt"),
+      "alpha\nbeta needle\ngamma\n",
+      "utf8",
+    );
+    writeFileSync(join(outsideDir, "secret.txt"), "top-secret-token\n".repeat(3), "utf8");
+    mkdirSync(join(outsideDir, "outside_dir"));
+    writeFileSync(join(outsideDir, "outside_dir", "secret2.txt"), "another-secret\n", "utf8");
+    mkdirSync(join(workspace, "many"));
+    for (let i = 0; i < 500; i += 1) {
+      writeFileSync(join(workspace, "many", `f${String(i).padStart(3, "0")}.txt`), "x", "utf8");
+    }
+    writeFileSync(
+      join(workspace, "big.txt"),
+      Array.from({ length: 1000 }, (_, i) => `line ${i}\n`).join(""),
+      "utf8",
+    );
+    writeFileSync(join(workspace, "wide.txt"), `needle ${"x".repeat(500)}\n`, "utf8");
+    writeFileSync(join(workspace, "matches.txt"), "needle\n".repeat(200), "utf8");
+    symlinkSync(join(outsideDir, "secret.txt"), join(workspace, "file_link.txt"));
+    symlinkSync(join(outsideDir, "outside_dir"), join(workspace, "dir_link"));
+    symlinkSync(join(outsideDir, "secret.txt"), join(workspace, "chain2.txt"));
+    symlinkSync(join(workspace, "chain2.txt"), join(workspace, "chain1.txt"));
+    symlinkSync(join(workspace, "loop_a"), join(workspace, "loop_b"));
+    symlinkSync(join(workspace, "loop_b"), join(workspace, "loop_a"));
+    symlinkSync(join(workspace, "src", "hello.txt"), join(workspace, "inside_link.txt"));
+    execFileSync("mkfifo", [join(workspace, "pipe")]); // Node has no FIFO API
+  };
+
+  it("refuses symlink escapes, loops and special files and holds every output cap", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-adv-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "agk-ts-adv-out-"));
+    buildAdversarialWorkspace(workspace, outsideDir);
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+      "--approved",
+      "run_sql",
+    ]);
+    try {
+      const initResp = await reader.initialize();
+      assert.ok(initResp.result !== undefined);
+
+      for (const path of ["file_link.txt", "chain1.txt", "chain2.txt", "dir_link/secret2.txt"]) {
+        const r = await call(reader, "read_file", { path });
+        assert.equal(r.isError, true, path);
+        assert.ok(r.text.includes("DENIED"), r.text);
+        assert.equal(r.text.includes("secret-token"), false);
+      }
+      for (const path of ["dir_link", "dir_link/", "./dir_link"]) {
+        const listed = await call(reader, "list_files", { path });
+        assert.equal(listed.isError, true, path);
+        assert.ok(listed.text.includes("DENIED"), listed.text);
+        const found = await call(reader, "search_text", { query: "secret", path });
+        assert.equal(found.isError, true, path);
+        assert.ok(found.text.includes("DENIED"), found.text);
+      }
+      // Symlink loops: realpath fails with ELOOP, so the call is refused promptly.
+      for (const path of ["loop_a", "loop_a/hello.txt"]) {
+        const r = await call(reader, "read_file", { path });
+        assert.equal(r.isError, true, path);
+        assert.equal(r.text.includes("secret"), false);
+      }
+      // A FIFO used to block readFile forever (the client would time out at 5 s).
+      const fifo = await call(reader, "read_file", { path: "pipe" });
+      assert.equal(fifo.isError, true);
+      assert.ok(fifo.text.includes("not a regular file"), fifo.text);
+      const dir = await call(reader, "read_file", { path: "." });
+      assert.equal(dir.isError, true);
+      assert.ok(dir.text.includes("not a regular file"), dir.text);
+
+      // The 200-entry cap is filled by many/* before src/, so inspect the two roots separately.
+      const top = await call(reader, "list_files", { path: "." });
+      assert.ok(top.text.startsWith("big.txt\ninside_link.txt\nmany/f000.txt"), top.text.slice(0, 60));
+      const srcListing = await call(reader, "list_files", { path: "src" });
+      assert.equal(srcListing.text, "src/hello.txt"); // entries are workspace-relative
+      for (const listing of [top.text, srcListing.text]) {
+        for (const name of ["file_link.txt", "chain1.txt", "chain2.txt", "loop_a", "loop_b", "pipe"]) {
+          assert.equal(listing.split("\n").includes(name), false, name);
+        }
+      }
+      const found = await call(reader, "search_text", { query: "secret", path: "." });
+      assert.equal(found.text, "no matches");
+      for (const glob of ["../**/*", "/**/*", "**/../../**/*"]) {
+        const listed = await call(reader, "list_files", { path: ".", glob });
+        assert.equal(listed.text.includes("secret"), false, glob);
+      }
+
+      const page = await call(reader, "read_file", { path: "big.txt", start: 1, end: 400 });
+      const lines = page.text.split("\n");
+      assert.equal(lines.length, 400);
+      assert.ok(lines[0]?.endsWith("line 0"));
+      assert.ok(lines[399]?.endsWith("line 399"));
+      for (const args of [
+        { path: "big.txt", end: 100000 },
+        { path: "big.txt", start: 1000000 },
+      ]) {
+        const r = await call(reader, "read_file", args);
+        assert.equal(r.isError, true, JSON.stringify(args));
+        assert.ok(r.text.includes("outside"), r.text);
+      }
+      const many = await call(reader, "list_files", { path: "many" });
+      assert.equal(many.text.split("\n").filter((l) => l.endsWith(".txt")).length, 200);
+      const tooMany = await call(reader, "search_text", {
+        query: "needle",
+        path: ".",
+        max_results: 1000,
+      });
+      assert.equal(tooMany.isError, true);
+      assert.ok(tooMany.text.includes("outside"), tooMany.text);
+      const rows = await call(reader, "search_text", {
+        query: "needle",
+        path: ".",
+        max_results: 50,
+      });
+      assert.equal(rows.text.split("\n").length, 50);
+      for (const row of rows.text.split("\n")) {
+        assert.ok(
+          /^(inside_link\.txt|matches\.txt|src\/hello\.txt|wide\.txt):/.test(row),
+          row,
+        );
+      }
+      const wide = await call(reader, "search_text", {
+        query: "^needle x{100}",
+        path: ".",
+        max_results: 5,
+      });
+      const wideRow = wide.text.split("\n")[0] ?? "";
+      assert.ok(wideRow.startsWith("wide.txt:1:"), wideRow);
+      assert.equal(wideRow.split(":")[2]?.length, 160);
+      const sql = await call(reader, "run_sql", { sql: `SELECT ${"x".repeat(1000)}` });
+      assert.equal(sql.isError, false);
+      assert.equal(sql.text.length, "EXECUTED (approved): ".length + 120);
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it("admits exactly five approved writes in a burst and refuses unapproved writes whatever the payload", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-adv2-"));
+    const approved = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+      "--approved",
+      "run_sql",
+    ]);
+    const bare = new StdioClient(["--policy", POLICY_PATH, "--workspace", workspace]);
+    // Approving a read tool grants nothing else.
+    const wrongApproval = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+      "--approved",
+      "list_files",
+    ]);
+    try {
+      await approved.initialize();
+      await bare.initialize();
+      await wrongApproval.initialize();
+      const outcomes: boolean[] = [];
+      for (let i = 0; i < 40; i += 1) {
+        outcomes.push((await call(approved, "run_sql", { sql: `SELECT ${i}` })).isError);
+      }
+      assert.equal(outcomes.filter((isError) => !isError).length, 5);
+      assert.equal(outcomes[4], false);
+      assert.equal(outcomes[5], true);
+      for (const args of [
+        { sql: "DROP TABLE orders" },
+        { sql: "" },
+        { sql: "x".repeat(5000) },
+        { sql: "SELECT 1", path: "." },
+      ]) {
+        const b = await call(bare, "run_sql", args);
+        assert.equal(b.isError, true, JSON.stringify(args));
+        assert.ok(b.text.includes("DENIED"), b.text);
+        const w = await call(wrongApproval, "run_sql", args);
+        assert.equal(w.isError, true);
+        assert.ok(w.text.includes("needs human approval"), w.text);
+      }
+      const newline = await call(bare, "read_file", { path: "src/hello.txt\n" });
+      assert.equal(newline.isError, true);
+      assert.ok(newline.text.includes("DENIED"), newline.text);
+    } finally {
+      approved.close();
+      bare.close();
+      wrongApproval.close();
+      rmSync(workspace, { recursive: true, force: true });
     }
   });
 });
