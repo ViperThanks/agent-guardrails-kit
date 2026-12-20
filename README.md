@@ -51,7 +51,8 @@ flowchart LR
 | [`gates/policy-drift/`](gates/policy-drift/) | Python stdlib only | `policy_check.py` (cross-checks policy JSON against Python & TS server sources), `lint_rules.py` (`AGENTS.md` + layered rules + 32 KiB byte cap), `context_budget.py` (token & byte caps), and `verify_spec.py` (Given/When/Then spec readiness). |
 | [`gates/anti-fake-test/`](gates/anti-fake-test/) | Python stdlib + Bash | `anti_fake_test.py` catches skipped tests, `.only()`, tautologies, mocked-away assertions, swallowed exceptions, missing assertions, snapshot-only suites, and lint/type disables. `mutation_smoke.sh` injects a real code defect and requires unit tests to fail. |
 | [`examples/`](examples/) | Markdown | Production-ready `AGENTS.md`, `file-map.md`, layered `on-match` rule templates, and a spec-driven task template. |
-| [`.github/workflows/verify.yml`](.github/workflows/verify.yml) & [`ci/pre-push.sh`](ci/pre-push.sh) | GitHub Actions / Bash | Server-side required status check and matching local pre-push hook backed by `scripts/verify_all.py`. |
+| [`scripts/verify_all.py`](scripts/verify_all.py) & [`scripts/privacy-audit.py`](scripts/privacy-audit.py) | Python stdlib only | Single-command 13-check verification harness and zero-dependency privacy audit (secrets/tokens, private IPv4 ranges, maintainer hostnames, personal home-directory paths). |
+| [`.github/workflows/verify.yml`](.github/workflows/verify.yml), [`.github/workflows/ci.yml`](.github/workflows/ci.yml) & [`ci/pre-push.sh`](ci/pre-push.sh) | GitHub Actions / Bash | Required status checks (full verification suite plus privacy audit) and matching local pre-push hook backed by `scripts/verify_all.py`. |
 
 ---
 
@@ -62,7 +63,13 @@ flowchart LR
 - **Python 3.10+** (all CI gates under `gates/` use the Python standard library only)
 - **Node 22.18+** (runs TypeScript natively for the TypeScript MCP server and tests)
 
-### 1. Install MCP server dependencies
+### 1. Install
+
+```bash
+make setup
+```
+
+Equivalent manual steps:
 
 ```bash
 # Python MCP server environment
@@ -73,13 +80,35 @@ mcp-servers/python/.venv/bin/pip install -r mcp-servers/python/requirements.txt
 cd mcp-servers/typescript && npm install && cd ../..
 ```
 
-*(Or simply run `make setup`.)*
+### 2. Run
 
-### 2. Run the full verification harness
+Launch either MCP server over stdio against the current repository (read-only mode; write tools such as `run_sql` stay denied server-side unless passed via `--approved`):
 
 ```bash
-python3 scripts/verify_all.py
+# Python MCP server
+mcp-servers/python/.venv/bin/python mcp-servers/python/server.py --workspace .
+
+# TypeScript MCP server
+node mcp-servers/typescript/server.ts --workspace .
 ```
+
+Non-interactive smoke check (initialize + list tools, then exit):
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"quickstart","version":"0.0.0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | mcp-servers/python/.venv/bin/python mcp-servers/python/server.py --workspace .
+```
+
+### 3. Test
+
+```bash
+make verify
+```
+
+This is the single-command test suite (`python3 scripts/verify_all.py`). Use `make verify-verbose` to print output for every check.
 
 Verified output:
 
@@ -88,13 +117,13 @@ agent-guardrails-kit verification suite
 ====================================================================
 [PASS] 1. Python syntax (py_compile)                (0.04s)
 [PASS] 2. Python ToolGuard unit tests               (0.05s)
-[PASS] 3. Python MCP stdio roundtrip                (0.45s)
-[PASS] 4. TypeScript strict typecheck               (0.65s)
-[PASS] 5. TypeScript unit + MCP stdio roundtrip     (0.27s)
+[PASS] 3. Python MCP stdio roundtrip                (3.27s)
+[PASS] 4. TypeScript strict typecheck               (0.59s)
+[PASS] 5. TypeScript unit + MCP stdio roundtrip     (0.80s)
 [PASS] 6. MCP policy-vs-source drift check          (0.03s)
-[PASS] 7. Instruction & rules lint (32 KiB cap)     (0.03s)
+[PASS] 7. Instruction & rules lint (32 KiB cap)     (0.02s)
 [PASS] 8. Context & byte budget gate                (0.03s)
-[PASS] 9. Spec readiness gate                       (0.03s)
+[PASS] 9. Spec readiness gate                       (0.02s)
 [PASS] 10. Policy-drift unit & negative tests       (0.05s)
 [PASS] 11. Anti-fake-test self-scan (repo tests)    (0.03s)
 [PASS] 12. Anti-fake-test unit & negative tests     (0.04s)
@@ -103,17 +132,15 @@ agent-guardrails-kit verification suite
 Summary: 13/13 checks passed, 0 failed, 0 skipped
 ```
 
-### 3. Run either MCP server against a workspace
+### 4. Privacy audit
 
 ```bash
-# Read-only mode (write tools such as run_sql are denied server-side)
-mcp-servers/python/.venv/bin/python mcp-servers/python/server.py --workspace /path/to/repo
-
-# Explicitly approve a write tool for a single session (still rate-limited)
-node mcp-servers/typescript/server.ts --workspace /path/to/repo --approved run_sql
+python3 scripts/privacy-audit.py
 ```
 
-### 4. Drop any gate directly into your own repository
+Exits 0 with `privacy audit: OK (<N> files scanned, 0 findings)`. Any secret/token pattern, private IPv4 range, maintainer hostname, or personal home-directory path produces redacted `file:line` findings and a non-zero exit code.
+
+### 5. Drop any gate into your own repository
 
 Every gate under `gates/` is a self-contained Python stdlib script:
 
@@ -127,7 +154,9 @@ python3 gates/policy-drift/policy_check.py \
 python3 gates/policy-drift/lint_rules.py examples/AGENTS.md examples/rules
 
 # Scan test suites for skipped, tautological, swallowed, or mocked-away tests
-python3 gates/anti-fake-test/anti_fake_test.py tests/
+python3 gates/anti-fake-test/anti_fake_test.py \
+  mcp-servers/python/tests mcp-servers/typescript/tests \
+  gates/policy-drift/tests gates/anti-fake-test/tests
 
 # Verify tests actually fail when an operator is mutated
 bash gates/anti-fake-test/mutation_smoke.sh
@@ -147,3 +176,6 @@ bash gates/anti-fake-test/mutation_smoke.sh
 ## License
 
 Released under the [MIT License](LICENSE).
+
+See [CHANGELOG.md](CHANGELOG.md) for release history and
+[docs/RELEASING.md](docs/RELEASING.md) for the release process.
