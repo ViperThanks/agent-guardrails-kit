@@ -2,17 +2,50 @@
 __pycache__/
 *.py[cod]
 .venv/
+venv/
+env/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+*.egg-info/
 
 # Node / TypeScript
 node_modules/
 dist/
+build/
 coverage/
+*.tsbuildinfo
 
-# Local environment & transcripts
+# Package manager credentials (may carry registry auth tokens)
+.npmrc
+.netrc
+
+# Local environment, transcripts & run logs
 .env
 *.env
 !.env.example
 *.jsonl
 .sessions/
+*.log
+logs/
+
+# Patch / merge residue
+*.patch
+*.patch.yml
+*.orig
+*.rej
+
+# Editors & local agent state
+.idea/
+.vscode/
+.cursor/
+.claude/
+
+# Alternate lockfiles (npm is the single supported package manager)
+bun.lock
+bun.lockb
+
+# OS metadata
 .DS_Store
