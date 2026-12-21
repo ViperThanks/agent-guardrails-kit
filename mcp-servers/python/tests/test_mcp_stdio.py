@@ -692,6 +692,143 @@ class AdversarialWorkspaceTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_read_file_crlf_trailing_newline_and_range_scoped_binary(self) -> None:
+        """N1：CRLF 去掉 CR、末尾换行不产生幻影空行，end 之后的 NUL 不影响本次读取。"""
+        (self.workspace / "crlf.txt").write_bytes(b"line1\r\nline2\r\n")
+        (self.workspace / "nul_after_range.txt").write_bytes(
+            b"a\nb\nc\nd\nneedle\x00tail\n"
+        )
+        client = self._spawn()
+        try:
+            _, second = self._call(
+                client, "read_file", {"path": "crlf.txt", "start": 2, "end": 2}
+            )
+            self.assertEqual(second, "    2  line2")
+            _, all_lines = self._call(
+                client, "read_file", {"path": "crlf.txt", "start": 1, "end": 400}
+            )
+            self.assertEqual(all_lines, "    1  line1\n    2  line2")
+            _, beyond = self._call(
+                client, "read_file", {"path": "crlf.txt", "start": 3, "end": 3}
+            )
+            self.assertTrue(beyond.startswith("ERROR:"), beyond)
+            self.assertIn("beyond 2 lines", beyond)
+            is_error, scoped = self._call(
+                client,
+                "read_file",
+                {"path": "nul_after_range.txt", "start": 1, "end": 3},
+            )
+            self.assertFalse(is_error, scoped)
+            self.assertEqual(scoped, "    1  a\n    2  b\n    3  c")
+        finally:
+            client.close()
+
+    def test_list_files_prunes_skip_dirs_only_below_explicit_base(self) -> None:
+        """N2：遍历时按 skip_dirs 剪枝；显式路径进入被跳过目录仍正常列出与搜索。"""
+        for dirname in ("node_modules", ".venv", "__pycache__", "dist", ".git"):
+            directory = self.workspace / dirname
+            directory.mkdir(exist_ok=True)
+            (directory / "hidden.txt").write_text(
+                "SKIPDIR_NEEDLE\n", encoding="utf-8"
+            )
+        (self.workspace / "visible.txt").write_text(
+            "SKIPDIR_NEEDLE\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            _, implicit = self._call(
+                client, "list_files", {"path": ".", "glob": "**/hidden.txt"}
+            )
+            self.assertEqual(implicit, "no files")
+            _, visible = self._call(
+                client, "list_files", {"path": ".", "glob": "visible.txt"}
+            )
+            self.assertEqual(visible, "visible.txt")
+            _, explicit = self._call(
+                client, "list_files", {"path": "node_modules", "glob": "*"}
+            )
+            self.assertEqual(explicit, "node_modules/hidden.txt")
+            _, explicit_search = self._call(
+                client,
+                "search_text",
+                {"query": "SKIPDIR_NEEDLE", "path": "node_modules", "max_results": 10},
+            )
+            self.assertEqual(
+                explicit_search, "node_modules/hidden.txt:1:SKIPDIR_NEEDLE"
+            )
+        finally:
+            client.close()
+
+    def test_search_multibyte_truncation_and_nul_only_utf8_skip(self) -> None:
+        """N3：搜索行按字符边界截断；合法 UTF-8 中含 NUL 的文件仍按二进制跳过。"""
+        (self.workspace / "cjk_search.txt").write_text(
+            "中" * 100 + "\n", encoding="utf-8"
+        )
+        (self.workspace / "nul_valid.txt").write_bytes(
+            b"needle_in_nul\x00tail\n"
+        )
+        client = self._spawn()
+        try:
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": "中", "path": ".", "max_results": 5},
+            )
+            rows = [
+                row
+                for row in found.split("\n")
+                if row.startswith("cjk_search.txt:1:")
+            ]
+            self.assertEqual(len(rows), 1, found)
+            cut = rows[0].split(":", 2)[2]
+            self.assertEqual(cut, "中" * 53)
+            self.assertNotIn("\ufffd", cut)
+            self.assertLessEqual(len(cut.encode("utf-8")), 160)
+            _, skipped = self._call(
+                client,
+                "search_text",
+                {"query": "needle_in_nul", "path": ".", "max_results": 5},
+            )
+            self.assertEqual(skipped, "no matches")
+        finally:
+            client.close()
+
+    def test_search_worker_watchdog_enforces_time_budget(self) -> None:
+        """N3/M25：父进程存活时，超过 timeout_seconds 预算的 worker 仍须自杀退出。"""
+        directory = self.workspace / "budget"
+        directory.mkdir()
+        (directory / "redos.txt").write_text("a" * 40 + "b\n", encoding="utf-8")
+        payload = json.dumps(
+            {
+                "root": str(self.workspace.resolve()),
+                "base": str(directory.resolve()),
+                "query": "(a|aa)+$",
+                "max_results": 5,
+                "max_line_bytes": 160,
+                "max_file_bytes": 2_000_000,
+                "skip_dirs": [],
+                "parent_pid": os.getpid(),
+                "timeout_seconds": 0.1,
+            }
+        )
+        worker = subprocess.Popen(
+            [sys.executable, str(PYTHON_DIR / "search_worker.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        started = time.monotonic()
+        try:
+            worker.communicate(payload, timeout=4)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.communicate()
+            self.fail("search worker watchdog did not enforce the time budget")
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(worker.returncode, 0)
+        self.assertLess(elapsed, 3.5)
+
     def test_search_worker_exits_when_server_is_killed(self) -> None:
         """S1：ReDoS 搜索进行中 SIGKILL server，worker 看门狗须在 3 秒内自杀不留孤儿。"""
         (self.workspace / "redos.txt").write_text(

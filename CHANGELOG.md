@@ -40,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuse/skip binary (NUL) or non-UTF-8 files in parity with Python; byte
   truncation drops incomplete multibyte tails instead of emitting U+FFFD, and
   `list_files` no longer leaks absolute paths on `ENOTDIR`.
+- TypeScript `read_file` again strips CRLF carriage returns, ignores a trailing
+  newline instead of emitting a phantom empty line, and scopes binary/UTF-8
+  checks to the requested line range; `list_files` prunes `skip_dirs` only while
+  traversing, so an explicit path inside those directories stays listable and
+  searchable on both servers.
 - `mutation_smoke.sh` accepts genuine unittest failures with `skipped` /
   `expected failures` annotations, and regression tests lock crash (exit without
   summary) and skipped-suite kill branches; mutation runs disable `.pyc`

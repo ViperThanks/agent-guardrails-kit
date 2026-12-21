@@ -589,6 +589,146 @@ describe("TypeScript MCP server adversarial workspace cases", () => {
     }
   });
 
+  // N1：CRLF 去掉 CR、末尾换行不产生幻影空行，且只校验本次读取范围内的字节。
+  it("normalizes CRLF, drops trailing phantom lines, and scopes binary checks to the read range", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-crlf-"));
+    writeFileSync(join(workspace, "crlf.txt"), "line1\r\nline2\r\n", "utf8");
+    writeFileSync(
+      join(workspace, "nul_after_range.txt"),
+      Buffer.concat([
+        Buffer.from("a\nb\nc\nd\nneedle", "utf8"),
+        Buffer.from([0]),
+        Buffer.from("tail\n", "utf8"),
+      ]),
+    );
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      const second = await call(reader, "read_file", {
+        path: "crlf.txt",
+        start: 2,
+        end: 2,
+      });
+      assert.equal(second.isError, false);
+      assert.equal(second.text, "    2  line2");
+      assert.equal(second.text.includes("\r"), false);
+      const all = await call(reader, "read_file", {
+        path: "crlf.txt",
+        start: 1,
+        end: 400,
+      });
+      assert.equal(all.text, "    1  line1\n    2  line2");
+      const beyond = await call(reader, "read_file", {
+        path: "crlf.txt",
+        start: 3,
+        end: 3,
+      });
+      assert.equal(beyond.isError, true);
+      assert.ok(beyond.text.includes("beyond 2 lines"), beyond.text);
+      const scoped = await call(reader, "read_file", {
+        path: "nul_after_range.txt",
+        start: 1,
+        end: 3,
+      });
+      assert.equal(scoped.isError, false, scoped.text);
+      assert.equal(scoped.text, "    1  a\n    2  b\n    3  c");
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // N2：skip_dirs 只在向下遍历时剪枝；显式路径进入被跳过目录时两端一致返回结果。
+  it("prunes skip_dirs during traversal but honors explicit skip-dir paths", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-skip-explicit-"));
+    for (const dirname of ["node_modules", ".venv", "__pycache__", "dist", ".git"]) {
+      mkdirSync(join(workspace, dirname));
+      writeFileSync(join(workspace, dirname, "hidden.txt"), "SKIPDIR_NEEDLE\n", "utf8");
+    }
+    writeFileSync(join(workspace, "visible.txt"), "SKIPDIR_NEEDLE\n", "utf8");
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      const implicit = await call(reader, "list_files", {
+        path: ".",
+        glob: "**/hidden.txt",
+      });
+      assert.equal(implicit.isError, false);
+      assert.equal(implicit.text, "no files");
+      const visible = await call(reader, "list_files", {
+        path: ".",
+        glob: "visible.txt",
+      });
+      assert.equal(visible.text, "visible.txt");
+      const explicit = await call(reader, "list_files", {
+        path: "node_modules",
+        glob: "*",
+      });
+      assert.equal(explicit.text, "node_modules/hidden.txt");
+      const explicitSearch = await call(reader, "search_text", {
+        query: "SKIPDIR_NEEDLE",
+        path: "node_modules",
+        max_results: 10,
+      });
+      assert.equal(explicitSearch.text, "node_modules/hidden.txt:1:SKIPDIR_NEEDLE");
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // N3：搜索侧多字节截断按字符边界且无 U+FFFD；含 NUL 的合法 UTF-8 文件被跳过。
+  it("truncates multibyte search hits on boundaries and skips valid UTF-8 NUL files", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-search-bytes-"));
+    writeFileSync(join(workspace, "cjk_search.txt"), `${"中".repeat(100)}\n`, "utf8");
+    writeFileSync(
+      join(workspace, "nul_valid.txt"),
+      Buffer.from("needle_in_nul\u0000tail\n", "utf8"),
+    );
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      const found = await call(reader, "search_text", {
+        query: "中",
+        path: ".",
+        max_results: 5,
+      });
+      const row =
+        found.text
+          .split("\n")
+          .find((line) => line.startsWith("cjk_search.txt:1:")) ?? "";
+      assert.ok(row.length > 0, found.text);
+      const cut = row.slice("cjk_search.txt:1:".length);
+      assert.equal(cut, "中".repeat(53));
+      assert.equal(cut.includes("\ufffd"), false);
+      assert.ok(Buffer.byteLength(cut, "utf8") <= 160);
+      const skipped = await call(reader, "search_text", {
+        query: "needle_in_nul",
+        path: ".",
+        max_results: 5,
+      });
+      assert.equal(skipped.text, "no matches");
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   // S2：skip_dirs 剪枝依赖/缓存/构建目录；本仓全树无匹配搜索须在 5 秒预算内完成。
   it("skips configured directories and searches the full repo below timeout", async () => {
     const workspace = mkdtempSync(join(tmpdir(), "agk-ts-skip-"));

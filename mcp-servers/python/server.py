@@ -243,10 +243,11 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
         confined = []
         for entry in hits:
             try:
-                rel = entry.relative_to(root)
-                # 跳过策略配置的依赖/缓存/构建目录与 .git，保持输出聚焦仓库源码。
-                if any(part in skip_dir_set for part in rel.parts):
+                # 仅在相对 base 向下遍历时剪枝；显式传入的路径视为用户意图，不按 skip_dirs 过滤。
+                rel_from_base = entry.relative_to(base)
+                if any(part in skip_dir_set for part in rel_from_base.parts):
                     continue
+                rel = entry.relative_to(root)
                 entry.resolve().relative_to(root)
                 confined.append(str(rel))
             except ValueError:

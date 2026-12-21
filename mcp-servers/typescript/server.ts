@@ -327,20 +327,35 @@ async function main(): Promise<void> {
         const name = (error as Error).name;
         return text(`ERROR: ${name} reading ${args.path}`, true);
       }
-      const classification = classifyUtf8Buffer(buffer);
+      // 只为本次读取范围（前 limitEnd 行）定位字节前缀：
+      // 与 Python 流式读取一致，end 之后的 NUL/非法 UTF-8 不应让请求失败。
+      let endOffset = buffer.length;
+      let newlineCount = 0;
+      for (let index = 0; index < buffer.length; index += 1) {
+        if (buffer[index] !== 0x0a) continue;
+        newlineCount += 1;
+        if (newlineCount === limitEnd) {
+          endOffset = index + 1;
+          break;
+        }
+      }
+      const prefix = buffer.subarray(0, endOffset);
+      const classification = classifyUtf8Buffer(prefix);
       if (classification === "binary") {
         return text(`ERROR: binary file: ${args.path}`, true);
       }
       if (classification === "invalid") {
         return text(`ERROR: UnicodeDecodeError reading ${args.path}`, true);
       }
-      const lines = buffer.toString("utf8").split("\n");
+      const lines = prefix.toString("utf8").split("\n");
+      // 末尾换行不产生幻影空行；每行去掉 CRLF 的 CR，与 Python rstrip("\r\n") 对齐。
+      if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
       if (args.start > lines.length) {
         return text(`ERROR: START beyond ${lines.length} lines`, true);
       }
       const selected = lines
         .slice(args.start - 1, limitEnd)
-        .map((line) => truncateLine(line, maxLineBytes));
+        .map((line) => truncateLine(line.replace(/\r+$/, ""), maxLineBytes));
       const numbered = selected.map(
         (line, idx) => `${String(args.start + idx).padStart(5)}  ${line}`,
       );
