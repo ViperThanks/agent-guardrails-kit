@@ -80,6 +80,7 @@ def words(text: str) -> int:
 
 
 def lint_rule_file(path: Path) -> list[str]:
+    """校验单个分层规则文件：front matter、章节、词数上限、Why 依据与模糊措辞。"""
     text = path.read_text(encoding="utf-8")
     front, body = split_front_matter(text)
     problems: list[str] = []
@@ -124,6 +125,7 @@ def lint_rule_file(path: Path) -> list[str]:
 def lint_root_file(
     path: Path, max_words: int, max_bytes: int = 4096
 ) -> list[str]:
+    """校验根指令文件：词数/字节上限、禁代码块、必须指向 file-map.md。"""
     raw = path.read_text(encoding="utf-8")
     byte_len = len(raw.encode("utf-8"))
     text = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL)
@@ -143,16 +145,47 @@ def lint_root_file(
 
 
 def main() -> int:
+    """入口：路径不存在/不是预期类型/零规则文件时 fail-closed（退出码 2）。"""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("root_file")
     ap.add_argument("rules_dirs", nargs="+")
     ap.add_argument("--max-root-words", type=int, default=150)
     ap.add_argument("--max-root-bytes", type=int, default=4096)
     ap.add_argument("--max-total-bytes", type=int, default=32768)
+    ap.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="allow a rules directory with zero markdown files",
+    )
     args = ap.parse_args()
 
-    failed = 0
     root_path = Path(args.root_file)
+    rules_dirs = [Path(directory) for directory in args.rules_dirs]
+    missing = [
+        path for path in [root_path, *rules_dirs] if not path.exists()
+    ]
+    if missing:
+        for path in missing:
+            print(f"[FAIL] path not found: {path}")
+        print("rules lint: 0 file(s) scanned, missing path")
+        return 2
+    if not root_path.is_file():
+        print(f"[FAIL] root file is not a regular file: {root_path}")
+        return 2
+    for directory in rules_dirs:
+        if not directory.is_dir():
+            print(f"[FAIL] rules path is not a directory: {directory}")
+            return 2
+
+    rule_files: list[Path] = []
+    for directory in rules_dirs:
+        rule_files.extend(sorted(directory.rglob("*.md")))
+    if not rule_files and not args.allow_empty:
+        print("[FAIL] no rule files matched (pass --allow-empty to allow)")
+        print(f"scanned 1 files")
+        return 2
+
+    failed = 0
     total_bytes = root_path.stat().st_size
 
     problems = lint_root_file(
@@ -165,16 +198,15 @@ def main() -> int:
     else:
         print(f"[OK]   {root_path}")
 
-    for directory in args.rules_dirs:
-        for path in sorted(Path(directory).rglob("*.md")):
-            total_bytes += path.stat().st_size
-            problems = lint_rule_file(path)
-            if problems:
-                failed += 1
-                for p in problems:
-                    print(f"[FAIL] {path}: {p}")
-            else:
-                print(f"[OK]   {path}")
+    for path in rule_files:
+        total_bytes += path.stat().st_size
+        problems = lint_rule_file(path)
+        if problems:
+            failed += 1
+            for p in problems:
+                print(f"[FAIL] {path}: {p}")
+        else:
+            print(f"[OK]   {path}")
 
     if total_bytes > args.max_total_bytes:
         failed += 1
@@ -188,6 +220,7 @@ def main() -> int:
             f"{args.max_total_bytes:,d} bytes"
         )
 
+    print(f"scanned {1 + len(rule_files)} files")
     print(f"rules lint: {failed} failure(s)")
     return 1 if failed else 0
 

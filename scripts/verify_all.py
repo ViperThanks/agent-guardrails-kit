@@ -237,7 +237,26 @@ def main() -> int:
         ),
         (
             "13. Mutation smoke gate",
-            ["bash", "gates/anti-fake-test/mutation_smoke.sh"],
+            [
+                "bash",
+                "-c",
+                # 除 fixture 外，再对本仓 ToolGuard 与 anti-fake-test 套件注入 3 处变异，
+                # 基线必须先绿、且只有断言失败才算杀死变异。
+                " && ".join(
+                    [
+                        "bash gates/anti-fake-test/mutation_smoke.sh",
+                        "bash gates/anti-fake-test/mutation_smoke.sh "
+                        "mcp-servers 'python/tool_guard.py:segment == \"..\":segment == \".__\"' "
+                        "'python3 -m unittest discover -s python/tests -p test_tool_guard.py'",
+                        "bash gates/anti-fake-test/mutation_smoke.sh "
+                        "mcp-servers 'python/tool_guard.py:len(window) >= limit:len(window) > limit' "
+                        "'python3 -m unittest discover -s python/tests -p test_tool_guard.py'",
+                        "bash gates/anti-fake-test/mutation_smoke.sh "
+                        "gates/anti-fake-test 'anti_fake_test.py:pytest\\.skip\\(:pytest\\.skipx\\(' "
+                        "'python3 -m unittest discover -s tests -p test_anti_fake_test.py'",
+                    ]
+                ),
+            ],
             REPO_ROOT,
         ),
     ]
