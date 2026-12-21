@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 PATH_KEYS = ("path", "root", "file", "directory")
-# fullmatch is used on purpose: with match(), `$` would also accept a segment that ends in a newline.
+# 路径段白名单：这里必须用 fullmatch，避免 Python 的 `$` 放行以换行结尾的路径段。
 SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._ -]+$")
 
 
@@ -44,7 +44,7 @@ class Decision:
 
 
 class ToolGuard:
-    """Enforce a declarative least-privilege MCP tool policy at runtime."""
+    """在运行时执行声明式最小权限策略（默认拒绝、参数白名单、路径围栏、审批与限流）。"""
 
     def __init__(
         self,
@@ -73,7 +73,22 @@ class ToolGuard:
         policy = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls(policy, approved=approved, clock=clock)
 
+    def output_cap(self, tool: str) -> dict[str, int]:
+        """返回策略里某工具的结构化输出上限；服务端据此裁剪响应，保证策略值真正生效。"""
+        rule = self.tools.get(tool)
+        if not isinstance(rule, dict):
+            return {}
+        cap = rule.get("output_cap")
+        if not isinstance(cap, dict):
+            return {}
+        result: dict[str, int] = {}
+        for key, value in cap.items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                result[str(key)] = value
+        return result
+
     def decide(self, tool: str, args: dict) -> Decision:
+        """按策略顺序校验工具调用：未声明工具、多余参数、审批、数值边界、路径围栏、限流。"""
         rule = self.tools.get(tool)
         if rule is None:
             return Decision(tool, False, f"'{tool}' is not in the policy")
@@ -119,6 +134,7 @@ class ToolGuard:
         return Decision(tool, True, "ok")
 
     def _consume_rate_slot(self, tool: str, limit: int) -> bool:
+        """滑动窗口限流：只保留最近 60 秒内的调用时间戳，被拒绝的调用不会占用配额。"""
         now = self._clock()
         window = self._call_log.setdefault(tool, deque())
         cutoff = now - 60.0
@@ -131,8 +147,7 @@ class ToolGuard:
 
     @staticmethod
     def path_ok(path: str) -> bool:
-        """Accept only relative paths made of safe segments that remain inside
-        the workspace (no absolute paths, no '~', no backslashes, no escaping '..')."""
+        """词法路径围栏：只接受工作区内的相对路径，拒绝绝对路径、`~`、反斜杠、NUL 与逃逸的 `..`。"""
         if not path or path.startswith("~") or "\\" in path or "\x00" in path:
             return False
         pure = PurePosixPath(path)
@@ -154,6 +169,7 @@ class ToolGuard:
 
 
 def within_limits(value: object, bound: dict) -> bool:
+    """校验数值参数是否为整数且落在策略声明的 min/max 闭区间内（布尔值不算整数）。"""
     if not isinstance(value, int) or isinstance(value, bool):
         return False
     if "min" in bound and value < bound["min"]:

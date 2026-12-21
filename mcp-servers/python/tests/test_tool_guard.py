@@ -64,6 +64,17 @@ class ToolGuardTests(unittest.TestCase):
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.reason, "ok")
 
+    def test_exposes_structured_output_caps_from_policy(self) -> None:
+        """策略里的 output_cap 必须可被 guard 提供给服务端实际消费。"""
+        caps = self.guard.output_cap("read_file")
+        self.assertEqual(
+            caps,
+            {"max_lines": 400, "max_line_bytes": 2000, "max_bytes": 65536},
+        )
+        self.assertEqual(
+            self.guard.output_cap("run_sql"), {"max_chars": 120}
+        )
+
     def test_denies_unexpected_argument(self) -> None:
         decision = self.guard.decide(
             "read_file", {"path": "src/app.ts", "encoding": "utf8"}

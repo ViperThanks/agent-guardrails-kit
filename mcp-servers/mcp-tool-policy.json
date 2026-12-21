@@ -8,7 +8,10 @@
       "readOnlyHint": true,
       "allowed_args": ["path", "glob"],
       "arg_limits": {},
-      "output_cap": "200 entries"
+      "output_cap": {
+        "max_entries": 200,
+        "max_bytes": 65536
+      }
     },
     "read_file": {
       "risk": "read",
@@ -18,7 +21,11 @@
         "start": {"min": 1, "max": 100000},
         "end": {"min": 1, "max": 400}
       },
-      "output_cap": "400 lines"
+      "output_cap": {
+        "max_lines": 400,
+        "max_line_bytes": 2000,
+        "max_bytes": 65536
+      }
     },
     "search_text": {
       "risk": "read",
@@ -27,7 +34,11 @@
       "arg_limits": {
         "max_results": {"min": 1, "max": 50}
       },
-      "output_cap": "50 matches, 160 chars per line"
+      "output_cap": {
+        "max_results": 50,
+        "max_line_bytes": 160,
+        "max_bytes": 65536
+      }
     },
     "run_sql": {
       "risk": "write",
@@ -35,7 +46,9 @@
       "requires_approval": true,
       "rate_limit_per_minute": 5,
       "allowed_args": ["sql"],
-      "output_cap": "20 rows"
+      "output_cap": {
+        "max_chars": 120
+      }
     }
   }
 }

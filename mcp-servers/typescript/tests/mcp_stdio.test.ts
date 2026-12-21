@@ -5,8 +5,12 @@ import {
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
 import {
+  closeSync,
+  ftruncateSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -54,13 +58,17 @@ class StdioClient {
     });
   }
 
-  request(method: string, params?: Record<string, unknown>): Promise<JsonRpcMessage> {
+  request(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs = 5000,
+  ): Promise<JsonRpcMessage> {
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(
         () => rejectPromise(new Error(`timeout waiting for ${method}`)),
-        5000,
+        timeoutMs,
       );
       this.pending.set(id, (msg) => {
         clearTimeout(timer);
@@ -440,6 +448,142 @@ describe("TypeScript MCP server adversarial workspace cases", () => {
       approved.close();
       bare.close();
       wrongApproval.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // 阻断 B1 / 应修 #2：覆盖 5 MB 单行、100 MB 稀疏文件、整响应字节上限与 ReDoS 超时终止。
+  it("enforces read_file byte caps, skips oversized search inputs, and times out ReDoS", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-caps-"));
+    mkdirSync(join(workspace, "src"));
+    writeFileSync(join(workspace, "src", "hello.txt"), "alpha\nbeta\n", "utf8");
+    writeFileSync(join(workspace, "huge_single.txt"), "x".repeat(5_000_000), "utf8");
+    writeFileSync(
+      join(workspace, "oversized_needle.txt"),
+      `UNIQUE_OVERSIZED_MARKER\n${"z".repeat(2_000_100)}`,
+      "utf8",
+    );
+    writeFileSync(join(workspace, "long_single.txt"), `${"x".repeat(100_000)}\n`, "utf8");
+    writeFileSync(
+      join(workspace, "many_long.txt"),
+      Array.from({ length: 400 }, () => `${"y".repeat(3000)}\n`).join(""),
+      "utf8",
+    );
+    const sparseFd = openSync(join(workspace, "sparse.txt"), "w");
+    ftruncateSync(sparseFd, 100_000_000);
+    closeSync(sparseFd);
+    writeFileSync(join(workspace, "redos.txt"), `${"a".repeat(40)}b\n`, "utf8");
+
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      for (const path of ["huge_single.txt", "oversized_needle.txt", "sparse.txt"]) {
+        const result = await call(reader, "read_file", { path, start: 1, end: 400 });
+        assert.equal(result.isError, true, path);
+        assert.ok(result.text.includes("file exceeds"), result.text);
+        assert.ok(result.text.length < 200, path);
+      }
+
+      const single = await call(reader, "read_file", {
+        path: "long_single.txt",
+        start: 1,
+        end: 1,
+      });
+      assert.ok(single.text.includes("…[+"), single.text.slice(0, 80));
+      assert.ok(single.text.length < 2300);
+      assert.equal(single.text.includes("x".repeat(5000)), false);
+
+      const page = await call(reader, "read_file", {
+        path: "many_long.txt",
+        start: 1,
+        end: 400,
+      });
+      assert.ok(Buffer.byteLength(page.text, "utf8") <= 65536);
+      assert.ok(page.text.includes("output byte cap reached"));
+
+      const found = await call(reader, "search_text", {
+        query: "UNIQUE_OVERSIZED_MARKER",
+        path: ".",
+        max_results: 5,
+      });
+      assert.equal(found.text, "no matches");
+
+      for (const query of ["(a+)+$", "(a*)*", "a".repeat(201)]) {
+        const started = Date.now();
+        const rejected = await call(reader, "search_text", {
+          query,
+          path: ".",
+          max_results: 5,
+        });
+        assert.equal(rejected.isError, true, query);
+        assert.ok(rejected.text.startsWith("ERROR:"), rejected.text);
+        assert.ok(Date.now() - started < 3000, query);
+      }
+
+      const started = Date.now();
+      const timedOut = await reader.request(
+        "tools/call",
+        {
+          name: "search_text",
+          arguments: { query: "(a|aa)+$", path: ".", max_results: 5 },
+        },
+        10_000,
+      );
+      const timedOutText = timedOut.result?.content?.[0]?.text ?? "";
+      assert.equal(Boolean(timedOut.result?.isError), true);
+      assert.ok(timedOutText.includes("search timed out"), timedOutText);
+      assert.ok(Date.now() - started < 8000);
+
+      // 搜索 worker 被终止后，主线程必须仍能立即响应其他工具。
+      const listing = await call(reader, "list_files", { path: "src" });
+      assert.equal(listing.text, "src/hello.txt");
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // 策略 output_cap 不是装饰文本：改小临时策略后 read_file 输出上限必须随之变化。
+  it("consumes structured output_cap from the loaded policy at runtime", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-policy-"));
+    writeFileSync(
+      join(workspace, "big.txt"),
+      Array.from({ length: 100 }, (_, i) => `line ${i}\n`).join(""),
+      "utf8",
+    );
+    const policy = JSON.parse(readFileSync(POLICY_PATH, "utf8")) as {
+      tools: { read_file: { output_cap: Record<string, number> } };
+    };
+    policy.tools.read_file.output_cap = {
+      max_lines: 2,
+      max_line_bytes: 32,
+      max_bytes: 256,
+    };
+    const customPolicy = join(workspace, "policy.json");
+    writeFileSync(customPolicy, JSON.stringify(policy), "utf8");
+    const reader = new StdioClient([
+      "--policy",
+      customPolicy,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      const page = await call(reader, "read_file", {
+        path: "big.txt",
+        start: 1,
+        end: 400,
+      });
+      const lines = page.text.split("\n");
+      assert.equal(lines.length, 2);
+      assert.ok(lines[0]?.endsWith("line 0"), lines[0]);
+    } finally {
+      reader.close();
       rmSync(workspace, { recursive: true, force: true });
     }
   });

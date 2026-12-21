@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -272,12 +273,17 @@ class AdversarialWorkspaceTests(unittest.TestCase):
         self.tmp.cleanup()
         shutil.rmtree(self.outside, ignore_errors=True)
 
-    def _spawn(self, extra_args: list[str] | None = None) -> StdioMcpClient:
+    def _spawn(
+        self,
+        extra_args: list[str] | None = None,
+        policy: Path = POLICY_PATH,
+    ) -> StdioMcpClient:
+        """启动测试用 stdio server；可替换 policy 以验证 output_cap 真正被运行时消费。"""
         cmd = [
             sys.executable,
             str(SERVER_SCRIPT),
             "--policy",
-            str(POLICY_PATH),
+            str(policy),
             "--workspace",
             str(self.workspace),
             *(extra_args or []),
@@ -447,6 +453,119 @@ class AdversarialWorkspaceTests(unittest.TestCase):
             self.assertIn("DENIED", text)
         finally:
             client.close()
+
+    def test_read_file_enforces_file_size_line_and_response_byte_caps(self) -> None:
+        """阻断 B1：5 MB 单行/100 MB 稀疏文件必须被拒，普通大文件也按单行与整响应字节裁剪。"""
+        (self.workspace / "huge_single.txt").write_bytes(b"x" * 5_000_000)
+        (self.workspace / "oversized_needle.txt").write_text(
+            "UNIQUE_OVERSIZED_MARKER\n" + "z" * 2_000_100, encoding="utf-8"
+        )
+        (self.workspace / "long_single.txt").write_text(
+            "x" * 100_000 + "\n", encoding="utf-8"
+        )
+        (self.workspace / "many_long.txt").write_text(
+            "".join("y" * 3000 + "\n" for _ in range(400)), encoding="utf-8"
+        )
+        with open(self.workspace / "sparse.txt", "wb") as handle:
+            handle.truncate(100_000_000)
+        client = self._spawn()
+        try:
+            for path in ("huge_single.txt", "oversized_needle.txt", "sparse.txt"):
+                is_error, body = self._call(
+                    client, "read_file", {"path": path, "start": 1, "end": 400}, timeout=10
+                )
+                self.assertTrue(is_error or body.startswith("ERROR:"), body[:120])
+                self.assertIn("file exceeds", body)
+                self.assertLess(len(body), 200)
+
+            _, single = self._call(
+                client, "read_file", {"path": "long_single.txt", "start": 1, "end": 1}
+            )
+            self.assertIn("…[+", single)
+            self.assertLess(len(single), 2300)
+            self.assertNotIn("x" * 5000, single)
+
+            _, page = self._call(
+                client, "read_file", {"path": "many_long.txt", "start": 1, "end": 400}
+            )
+            self.assertLessEqual(len(page.encode("utf-8")), 65536)
+            self.assertIn("output byte cap reached", page)
+
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": "UNIQUE_OVERSIZED_MARKER", "path": ".", "max_results": 5},
+                timeout=10,
+            )
+            self.assertEqual(found, "no matches")
+        finally:
+            client.close()
+
+    def test_search_text_rejects_unsafe_regex_and_times_out(self) -> None:
+        """应修 #2：嵌套量词/超长查询直接拒绝；绕过启发式的回溯由子进程超时终止。"""
+        (self.workspace / "redos.txt").write_text(
+            "a" * 40 + "b\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            for query, expected in (
+                ("(a+)+$", "nested quantifiers"),
+                ("(a*)*", "nested quantifiers"),
+                ("(a+)+", "nested quantifiers"),
+                ("a" * 201, "exceeds 200 characters"),
+            ):
+                started = time.monotonic()
+                _, body = self._call(
+                    client,
+                    "search_text",
+                    {"query": query, "path": ".", "max_results": 5},
+                    timeout=10,
+                )
+                elapsed = time.monotonic() - started
+                self.assertTrue(body.startswith("ERROR:"), body)
+                self.assertIn(expected, body)
+                self.assertLess(elapsed, 3.0)
+
+            started = time.monotonic()
+            _, body = self._call(
+                client,
+                "search_text",
+                {"query": "(a|aa)+$", "path": ".", "max_results": 5},
+                timeout=10,
+            )
+            elapsed = time.monotonic() - started
+            self.assertIn("ERROR: search timed out", body)
+            self.assertLess(elapsed, 8.0)
+
+            # 搜索子进程被终止后，server 事件循环仍应能立即响应其他工具。
+            _, listing = self._call(client, "list_files", {"path": "src"}, timeout=5)
+            self.assertEqual(listing, "src/hello.txt")
+        finally:
+            client.close()
+
+    def test_output_cap_policy_is_consumed_at_runtime(self) -> None:
+        """策略 output_cap 不是装饰文本：修改临时策略后 server 输出上限随策略变化。"""
+        policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+        policy["tools"]["read_file"]["output_cap"] = {
+            "max_lines": 2,
+            "max_line_bytes": 32,
+            "max_bytes": 256,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_policy = Path(tmp) / "policy.json"
+            custom_policy.write_text(json.dumps(policy), encoding="utf-8")
+            client = self._spawn(policy=custom_policy)
+            try:
+                _, page = self._call(
+                    client,
+                    "read_file",
+                    {"path": "big.txt", "start": 1, "end": 400},
+                )
+                lines = page.split("\n")
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(lines[0].endswith("line 0"), lines[0])
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":
