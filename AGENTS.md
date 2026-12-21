@@ -50,7 +50,7 @@ CI runs two workflows on pull requests: `verify.yml` (full verification suite) a
   dependencies, no Docker-based CI, no large images.
 - Tests must be deterministic and real: no skipped tests, no tautologies, no
   mock-only assertions (`gates/anti-fake-test/` enforces this).
-- Documentation and code comments in this repository are written in English.
+- Documentation is written in English; code comments on new or modified code are written in Chinese (explain responsibility, contract, and why).
 
 ## Conventions
 

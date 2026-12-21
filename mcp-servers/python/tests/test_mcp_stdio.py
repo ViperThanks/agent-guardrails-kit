@@ -7,13 +7,16 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 PYTHON_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = PYTHON_DIR.parent.parent
 SERVER_SCRIPT = PYTHON_DIR / "server.py"
 POLICY_PATH = PYTHON_DIR.parent / "mcp-tool-policy.json"
 
@@ -272,12 +275,17 @@ class AdversarialWorkspaceTests(unittest.TestCase):
         self.tmp.cleanup()
         shutil.rmtree(self.outside, ignore_errors=True)
 
-    def _spawn(self, extra_args: list[str] | None = None) -> StdioMcpClient:
+    def _spawn(
+        self,
+        extra_args: list[str] | None = None,
+        policy: Path = POLICY_PATH,
+    ) -> StdioMcpClient:
+        """启动测试用 stdio server；可替换 policy 以验证 output_cap 真正被运行时消费。"""
         cmd = [
             sys.executable,
             str(SERVER_SCRIPT),
             "--policy",
-            str(POLICY_PATH),
+            str(policy),
             "--workspace",
             str(self.workspace),
             *(extra_args or []),
@@ -447,6 +455,439 @@ class AdversarialWorkspaceTests(unittest.TestCase):
             self.assertIn("DENIED", text)
         finally:
             client.close()
+
+    def test_read_file_enforces_file_size_line_and_response_byte_caps(self) -> None:
+        """阻断 B1：5 MB 单行/100 MB 稀疏文件必须被拒，普通大文件也按单行与整响应字节裁剪。"""
+        (self.workspace / "huge_single.txt").write_bytes(b"x" * 5_000_000)
+        (self.workspace / "oversized_needle.txt").write_text(
+            "UNIQUE_OVERSIZED_MARKER\n" + "z" * 2_000_100, encoding="utf-8"
+        )
+        (self.workspace / "long_single.txt").write_text(
+            "x" * 100_000 + "\n", encoding="utf-8"
+        )
+        (self.workspace / "many_long.txt").write_text(
+            "".join("y" * 3000 + "\n" for _ in range(400)), encoding="utf-8"
+        )
+        with open(self.workspace / "sparse.txt", "wb") as handle:
+            handle.truncate(100_000_000)
+        client = self._spawn()
+        try:
+            for path in ("huge_single.txt", "oversized_needle.txt", "sparse.txt"):
+                is_error, body = self._call(
+                    client, "read_file", {"path": path, "start": 1, "end": 400}, timeout=10
+                )
+                self.assertTrue(is_error or body.startswith("ERROR:"), body[:120])
+                self.assertIn("file exceeds", body)
+                self.assertLess(len(body), 200)
+
+            _, single = self._call(
+                client, "read_file", {"path": "long_single.txt", "start": 1, "end": 1}
+            )
+            self.assertIn("…[+", single)
+            self.assertLess(len(single), 2300)
+            self.assertNotIn("x" * 5000, single)
+
+            _, page = self._call(
+                client, "read_file", {"path": "many_long.txt", "start": 1, "end": 400}
+            )
+            self.assertLessEqual(len(page.encode("utf-8")), 65536)
+            self.assertIn("output byte cap reached", page)
+
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": "UNIQUE_OVERSIZED_MARKER", "path": ".", "max_results": 5},
+                timeout=10,
+            )
+            self.assertEqual(found, "no matches")
+        finally:
+            client.close()
+
+    def test_search_text_rejects_unsafe_regex_and_times_out(self) -> None:
+        """应修 #2：嵌套量词/超长查询直接拒绝；绕过启发式的回溯由子进程超时终止。"""
+        (self.workspace / "redos.txt").write_text(
+            "a" * 40 + "b\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            for query, expected in (
+                ("(a+)+$", "nested quantifiers"),
+                ("(a*)*", "nested quantifiers"),
+                ("(a+)+", "nested quantifiers"),
+                ("a" * 201, "exceeds 200 characters"),
+            ):
+                started = time.monotonic()
+                _, body = self._call(
+                    client,
+                    "search_text",
+                    {"query": query, "path": ".", "max_results": 5},
+                    timeout=10,
+                )
+                elapsed = time.monotonic() - started
+                self.assertTrue(body.startswith("ERROR:"), body)
+                self.assertIn(expected, body)
+                self.assertLess(elapsed, 3.0)
+
+            started = time.monotonic()
+            _, body = self._call(
+                client,
+                "search_text",
+                {"query": "(a|aa)+$", "path": ".", "max_results": 5},
+                timeout=10,
+            )
+            elapsed = time.monotonic() - started
+            self.assertIn("ERROR: search timed out", body)
+            self.assertLess(elapsed, 8.0)
+
+            # 搜索子进程被终止后，server 事件循环仍应能立即响应其他工具。
+            _, listing = self._call(client, "list_files", {"path": "src"}, timeout=5)
+            self.assertEqual(listing, "src/hello.txt")
+        finally:
+            client.close()
+
+    def test_output_cap_policy_is_consumed_at_runtime(self) -> None:
+        """策略 output_cap 不是装饰文本：修改临时策略后 server 输出上限随策略变化。"""
+        policy = json.loads(POLICY_PATH.read_text(encoding="utf-8"))
+        policy["tools"]["read_file"]["output_cap"] = {
+            "max_lines": 2,
+            "max_line_bytes": 32,
+            "max_bytes": 256,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_policy = Path(tmp) / "policy.json"
+            custom_policy.write_text(json.dumps(policy), encoding="utf-8")
+            client = self._spawn(policy=custom_policy)
+            try:
+                _, page = self._call(
+                    client,
+                    "read_file",
+                    {"path": "big.txt", "start": 1, "end": 400},
+                )
+                lines = page.split("\n")
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(lines[0].endswith("line 0"), lines[0])
+            finally:
+                client.close()
+
+    @staticmethod
+    def _child_pids(parent_pid: int) -> list[int]:
+        """列出直接子进程 PID；用于 S1 孤儿看门狗回归测试。"""
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        children: list[int] = []
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and int(parts[1]) == parent_pid:
+                children.append(int(parts[0]))
+        return children
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        """判断 PID 是否仍存活（僵尸进程不算存活）。"""
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        state = result.stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    def test_search_skips_configured_directories(self) -> None:
+        """S2：策略 skip_dirs 中的依赖/缓存/构建目录不参与搜索。"""
+        for dirname in ("node_modules", ".venv", "__pycache__", "dist", ".git"):
+            directory = self.workspace / dirname
+            directory.mkdir(exist_ok=True)
+            (directory / "hidden.txt").write_text(
+                "SKIPDIR_NEEDLE\n", encoding="utf-8"
+            )
+        (self.workspace / "visible.txt").write_text(
+            "SKIPDIR_NEEDLE\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": "SKIPDIR_NEEDLE", "path": ".", "max_results": 10},
+            )
+            self.assertEqual(found, "visible.txt:1:SKIPDIR_NEEDLE")
+        finally:
+            client.close()
+
+    def test_search_full_repo_without_match_finishes_below_timeout(self) -> None:
+        """S2：对本仓全树（含 node_modules/.venv）无匹配搜索应在超时预算内完成。"""
+        client = StdioMcpClient(
+            [
+                sys.executable,
+                str(SERVER_SCRIPT),
+                "--policy",
+                str(POLICY_PATH),
+                "--workspace",
+                str(REPO_ROOT),
+            ]
+        )
+        try:
+            self.assertIn("result", client.initialize())
+            query = "__no_such_" + "token_7f3a__"
+            started = time.monotonic()
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": query, "path": ".", "max_results": 5},
+                timeout=10,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(found, "no matches")
+            self.assertLess(elapsed, 4.5)
+        finally:
+            client.close()
+
+    def test_read_and_search_reject_binary_and_non_utf8(self) -> None:
+        """S3：.pyc/NUL 与 latin-1 非 UTF-8 文件应被拒绝/跳过，多字节截断不产生 U+FFFD。"""
+        (self.workspace / "tiny.pyc").write_bytes(
+            b"\x00\x01needle_in_pyc\xff\xfe"
+        )
+        (self.workspace / "latin.txt").write_bytes(
+            b"caf\xe9 needle_latinx\n"
+        )
+        (self.workspace / "multibyte.txt").write_text(
+            "中" * 1000 + "\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            _, pyc = self._call(client, "read_file", {"path": "tiny.pyc"})
+            self.assertTrue(pyc.startswith("ERROR:"), pyc)
+            self.assertIn("binary file", pyc)
+            self.assertNotIn("needle_in_pyc", pyc)
+
+            _, latin = self._call(client, "read_file", {"path": "latin.txt"})
+            self.assertTrue(latin.startswith("ERROR:"), latin)
+            self.assertIn("UnicodeDecodeError", latin)
+
+            _, multibyte = self._call(
+                client,
+                "read_file",
+                {"path": "multibyte.txt", "start": 1, "end": 1},
+            )
+            self.assertIn("…[+1002 bytes]", multibyte)
+            self.assertNotIn("\ufffd", multibyte)
+
+            _, found_pyc = self._call(
+                client,
+                "search_text",
+                {"query": "needle_in_pyc", "path": ".", "max_results": 5},
+            )
+            self.assertEqual(found_pyc, "no matches")
+            _, found_latin = self._call(
+                client,
+                "search_text",
+                {"query": "needle_latinx", "path": ".", "max_results": 5},
+            )
+            self.assertEqual(found_latin, "no matches")
+        finally:
+            client.close()
+
+    def test_read_file_crlf_trailing_newline_and_range_scoped_binary(self) -> None:
+        """N1：CRLF 去掉 CR、末尾换行不产生幻影空行，end 之后的 NUL 不影响本次读取。"""
+        (self.workspace / "crlf.txt").write_bytes(b"line1\r\nline2\r\n")
+        (self.workspace / "nul_after_range.txt").write_bytes(
+            b"a\nb\nc\nd\nneedle\x00tail\n"
+        )
+        client = self._spawn()
+        try:
+            _, second = self._call(
+                client, "read_file", {"path": "crlf.txt", "start": 2, "end": 2}
+            )
+            self.assertEqual(second, "    2  line2")
+            _, all_lines = self._call(
+                client, "read_file", {"path": "crlf.txt", "start": 1, "end": 400}
+            )
+            self.assertEqual(all_lines, "    1  line1\n    2  line2")
+            _, beyond = self._call(
+                client, "read_file", {"path": "crlf.txt", "start": 3, "end": 3}
+            )
+            self.assertTrue(beyond.startswith("ERROR:"), beyond)
+            self.assertIn("beyond 2 lines", beyond)
+            is_error, scoped = self._call(
+                client,
+                "read_file",
+                {"path": "nul_after_range.txt", "start": 1, "end": 3},
+            )
+            self.assertFalse(is_error, scoped)
+            self.assertEqual(scoped, "    1  a\n    2  b\n    3  c")
+        finally:
+            client.close()
+
+    def test_list_files_prunes_skip_dirs_only_below_explicit_base(self) -> None:
+        """N2：遍历时按 skip_dirs 剪枝；显式路径进入被跳过目录仍正常列出与搜索。"""
+        for dirname in ("node_modules", ".venv", "__pycache__", "dist", ".git"):
+            directory = self.workspace / dirname
+            directory.mkdir(exist_ok=True)
+            (directory / "hidden.txt").write_text(
+                "SKIPDIR_NEEDLE\n", encoding="utf-8"
+            )
+        (self.workspace / "visible.txt").write_text(
+            "SKIPDIR_NEEDLE\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            _, implicit = self._call(
+                client, "list_files", {"path": ".", "glob": "**/hidden.txt"}
+            )
+            self.assertEqual(implicit, "no files")
+            _, visible = self._call(
+                client, "list_files", {"path": ".", "glob": "visible.txt"}
+            )
+            self.assertEqual(visible, "visible.txt")
+            _, explicit = self._call(
+                client, "list_files", {"path": "node_modules", "glob": "*"}
+            )
+            self.assertEqual(explicit, "node_modules/hidden.txt")
+            _, explicit_search = self._call(
+                client,
+                "search_text",
+                {"query": "SKIPDIR_NEEDLE", "path": "node_modules", "max_results": 10},
+            )
+            self.assertEqual(
+                explicit_search, "node_modules/hidden.txt:1:SKIPDIR_NEEDLE"
+            )
+        finally:
+            client.close()
+
+    def test_search_multibyte_truncation_and_nul_only_utf8_skip(self) -> None:
+        """N3：搜索行按字符边界截断；合法 UTF-8 中含 NUL 的文件仍按二进制跳过。"""
+        (self.workspace / "cjk_search.txt").write_text(
+            "中" * 100 + "\n", encoding="utf-8"
+        )
+        (self.workspace / "nul_valid.txt").write_bytes(
+            b"needle_in_nul\x00tail\n"
+        )
+        client = self._spawn()
+        try:
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": "中", "path": ".", "max_results": 5},
+            )
+            rows = [
+                row
+                for row in found.split("\n")
+                if row.startswith("cjk_search.txt:1:")
+            ]
+            self.assertEqual(len(rows), 1, found)
+            cut = rows[0].split(":", 2)[2]
+            self.assertEqual(cut, "中" * 53)
+            self.assertNotIn("\ufffd", cut)
+            self.assertLessEqual(len(cut.encode("utf-8")), 160)
+            _, skipped = self._call(
+                client,
+                "search_text",
+                {"query": "needle_in_nul", "path": ".", "max_results": 5},
+            )
+            self.assertEqual(skipped, "no matches")
+        finally:
+            client.close()
+
+    def test_search_worker_watchdog_enforces_time_budget(self) -> None:
+        """N3/M25：父进程存活时，超过 timeout_seconds 预算的 worker 仍须自杀退出。"""
+        directory = self.workspace / "budget"
+        directory.mkdir()
+        (directory / "redos.txt").write_text("a" * 40 + "b\n", encoding="utf-8")
+        payload = json.dumps(
+            {
+                "root": str(self.workspace.resolve()),
+                "base": str(directory.resolve()),
+                "query": "(a|aa)+$",
+                "max_results": 5,
+                "max_line_bytes": 160,
+                "max_file_bytes": 2_000_000,
+                "skip_dirs": [],
+                "parent_pid": os.getpid(),
+                "timeout_seconds": 0.1,
+            }
+        )
+        worker = subprocess.Popen(
+            [sys.executable, str(PYTHON_DIR / "search_worker.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        started = time.monotonic()
+        try:
+            worker.communicate(payload, timeout=4)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.communicate()
+            self.fail("search worker watchdog did not enforce the time budget")
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(worker.returncode, 0)
+        self.assertLess(elapsed, 3.5)
+
+    def test_search_worker_exits_when_server_is_killed(self) -> None:
+        """S1：ReDoS 搜索进行中 SIGKILL server，worker 看门狗须在 3 秒内自杀不留孤儿。"""
+        (self.workspace / "redos.txt").write_text(
+            "a" * 40 + "b\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        child_pids: list[int] = []
+        try:
+            assert client.proc.stdin is not None
+            client.proc.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 999,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search_text",
+                            "arguments": {
+                                "query": "(a|aa)+$",
+                                "path": ".",
+                                "max_results": 5,
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            )
+            client.proc.stdin.flush()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not child_pids:
+                child_pids = self._child_pids(client.proc.pid)
+                if not child_pids:
+                    time.sleep(0.05)
+            self.assertTrue(child_pids, "search worker child process did not start")
+            time.sleep(0.3)  # 让 worker 进入回溯并把看门狗装好
+            client.proc.kill()
+            client.proc.wait(timeout=5)
+            deadline = time.monotonic() + 3.0
+            alive = [pid for pid in child_pids if self._pid_alive(pid)]
+            while alive and time.monotonic() < deadline:
+                time.sleep(0.05)
+                alive = [pid for pid in child_pids if self._pid_alive(pid)]
+            self.assertEqual(alive, [], f"orphan search worker still alive: {alive}")
+        finally:
+            for pid in child_pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    continue
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait(timeout=5)
+            for stream in (
+                client.proc.stdin,
+                client.proc.stdout,
+                client.proc.stderr,
+            ):
+                if stream is not None:
+                    stream.close()
 
 
 if __name__ == "__main__":

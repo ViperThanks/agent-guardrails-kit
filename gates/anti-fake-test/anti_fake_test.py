@@ -168,6 +168,7 @@ def is_test_file(path: Path) -> bool:
 
 
 def collect(paths: list[Path]) -> list[Path]:
+    """收集路径下的测试文件；真实文件直接纳入，目录递归并跳过依赖/构建目录。"""
     files: list[Path] = []
     for root in paths:
         if root.is_file():
@@ -184,6 +185,7 @@ def collect(paths: list[Path]) -> list[Path]:
 
 
 def scan(path: Path) -> list[str]:
+    """扫描单个测试文件，逐条返回带规则名/行号/命中片段的发现；空列表表示干净。"""
     text = path.read_text(encoding="utf-8")
     findings: list[str] = []
     for rule, patterns in PATTERN_RULES:
@@ -210,12 +212,30 @@ def scan(path: Path) -> list[str]:
 
 
 def main() -> int:
+    """入口：路径不存在或零测试文件默认 fail-closed（退出码 2），--allow-empty 可显式放行空扫描。"""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("paths", nargs="+")
+    ap.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="allow scanning zero matched test files",
+    )
     args = ap.parse_args()
-    files = collect([Path(p) for p in args.paths])
+    paths = [Path(p) for p in args.paths]
+    missing = [path for path in paths if not path.exists()]
+    if missing:
+        for path in missing:
+            print(f"[FAIL] path not found: {path}")
+        print("scanned 0 files")
+        print("fake-test scan: missing path")
+        return 2
+    files = collect(paths)
     if not files:
-        print("no test files matched")
+        print("scanned 0 files")
+        if not args.allow_empty:
+            print("[FAIL] no test files matched (pass --allow-empty to allow)")
+            return 2
+        print("fake-test scan: 0 clean, 0 flagged")
         return 0
     failed = 0
     for path in files:
@@ -227,6 +247,7 @@ def main() -> int:
         else:
             print(f"[OK]   {path}")
     clean = len(files) - failed
+    print(f"scanned {len(files)} files")
     print(f"fake-test scan: {clean} clean, {failed} flagged")
     return 1 if failed else 0
 

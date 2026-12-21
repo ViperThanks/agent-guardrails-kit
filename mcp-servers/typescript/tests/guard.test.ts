@@ -3,6 +3,11 @@ import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadPolicy, pathOk, ToolGuard, withinLimits } from "../guard.ts";
+import {
+  hasNestedQuantifiers,
+  MAX_QUERY_CHARS,
+  validateSearchQuery,
+} from "../regex_safety.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const POLICY_PATH = resolve(HERE, "..", "..", "mcp-tool-policy.json");
@@ -46,6 +51,43 @@ describe("ToolGuard (TypeScript)", () => {
     assert.equal(pathOk("~/.ssh/id_ed25519"), false);
     assert.equal(pathOk("a\\..\\b"), false);
     assert.equal(pathOk(""), false);
+  });
+
+  it("exposes structured output caps from the loaded policy", () => {
+    // 策略 output_cap 必须是结构化对象，且能被 guard 提供给服务端实际消费。
+    const guard = new ToolGuard(loadPolicy(POLICY_PATH));
+    assert.deepEqual(guard.outputCap("read_file"), {
+      max_lines: 400,
+      max_line_bytes: 2000,
+      max_bytes: 65536,
+    });
+    assert.deepEqual(guard.outputCap("run_sql"), { max_chars: 120 });
+  });
+
+  it("exposes skip_dirs from the loaded policy", () => {
+    // 策略 skip_dirs 必须能被服务端读取用于搜索/列目录剪枝。
+    const guard = new ToolGuard(loadPolicy(POLICY_PATH));
+    assert.deepEqual(guard.skipDirs(), [
+      ".git",
+      "node_modules",
+      ".venv",
+      "__pycache__",
+      "dist",
+    ]);
+  });
+
+  it("rejects unsafe search queries before regex execution", () => {
+    // 嵌套量词与超长查询必须在进入 RegExp 前拒绝，避免 ReDoS。
+    for (const query of ["(a+)+$", "(a*)*", "((a)+)+", "(.*)*"]) {
+      assert.equal(hasNestedQuantifiers(query), true, query);
+      const reason = validateSearchQuery(query);
+      assert.ok(reason !== null && reason.includes("nested quantifiers"), query);
+    }
+    assert.equal(hasNestedQuantifiers("needle"), false);
+    assert.equal(validateSearchQuery("needle"), null);
+    const tooLong = "a".repeat(MAX_QUERY_CHARS + 1);
+    const reason = validateSearchQuery(tooLong);
+    assert.ok(reason !== null && reason.includes("exceeds 200 characters"));
   });
 
   it("enforces numeric limits strictly on integers", () => {

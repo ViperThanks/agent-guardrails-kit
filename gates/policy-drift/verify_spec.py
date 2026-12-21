@@ -75,11 +75,17 @@ def acceptance_criteria(body: str) -> dict[int, list[str]]:
 
 
 def gwt_ok(text: str) -> bool:
+    """整词匹配 Given/When/Then；避免 when 命中 whenever、then 命中 strengthen 的误判。"""
     low = text.lower()
-    return "given" in low and "when" in low and "then" in low
+    return (
+        re.search(r"\bgiven\b", low) is not None
+        and re.search(r"\bwhen\b", low) is not None
+        and re.search(r"\bthen\b", low) is not None
+    )
 
 
 def verify(path: Path) -> list[str]:
+    """校验单个 spec：front matter、必需章节、未决标记、AC 的 GWT 与编号唯一性。"""
     text = path.read_text(encoding="utf-8")
     front, body = split_front_matter(text)
     problems: list[str] = []
@@ -139,12 +145,19 @@ def verify(path: Path) -> list[str]:
 
 
 def main() -> int:
+    """入口：逐个校验 spec 路径；任一路径不存在时 fail-closed 返回 2。"""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("specs", nargs="+")
     args = ap.parse_args()
+    paths = [Path(name) for name in args.specs]
+    missing = [path for path in paths if not path.exists()]
+    if missing:
+        for path in missing:
+            print(f"[FAIL] path not found: {path}")
+        print("spec check: missing path")
+        return 2
     failed = 0
-    for name in args.specs:
-        path = Path(name)
+    for path in paths:
         problems = verify(path)
         if problems:
             failed += 1
@@ -152,7 +165,8 @@ def main() -> int:
                 print(f"[FAIL] {path}: {p}")
         else:
             print(f"[OK]   {path}")
-    passed = len(args.specs) - failed
+    passed = len(paths) - failed
+    print(f"scanned {len(paths)} files")
     print(f"spec check: {passed} passed, {failed} failed")
     return 1 if failed else 0
 
