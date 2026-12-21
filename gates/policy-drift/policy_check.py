@@ -42,6 +42,17 @@ READ_ONLY_RE = {
     ".py": re.compile(r"readOnlyHint\s*=\s*(True|False)"),
 }
 
+# 策略顶层允许的键；新增字段必须在此登记并由 check_policy 校验，防止拼写错误被静默忽略。
+POLICY_TOP_LEVEL_KEYS = {
+    "version",
+    "server",
+    "default_decision",
+    "skip_dirs",
+    "tools",
+}
+# 遍历剪枝目录必须覆盖的最小集合（依赖/缓存/构建产物），与两端 guard 默认值一致。
+REQUIRED_SKIP_DIRS = (".git", "node_modules", ".venv", "__pycache__", "dist")
+
 # 结构化 output_cap 的字段约定：策略与源码常量都必须覆盖同一组上限。
 OUTPUT_CAP_SCHEMA: dict[str, tuple[str, ...]] = {
     "list_files": ("max_entries", "max_bytes"),
@@ -159,10 +170,23 @@ def py_tools(text: str) -> dict[str, dict]:
 
 
 def check_policy(policy: dict) -> list[str]:
-    """校验策略声明本身：默认拒绝、读写风险一致、写工具审批/限流、结构化输出上限。"""
+    """校验策略声明本身：顶层键、默认拒绝、skip_dirs、读写风险一致、写工具审批/限流、结构化输出上限。"""
     problems: list[str] = []
     if policy.get("default_decision") != "deny":
         problems.append("default_decision is not 'deny'")
+    for key in sorted(set(policy) - POLICY_TOP_LEVEL_KEYS):
+        problems.append(f"unknown top-level policy key: {key}")
+    skip_dirs = policy.get("skip_dirs")
+    if not isinstance(skip_dirs, list) or not all(
+        isinstance(item, str) and item for item in skip_dirs
+    ):
+        problems.append("skip_dirs must be a list of non-empty directory names")
+    else:
+        missing_skip = [name for name in REQUIRED_SKIP_DIRS if name not in skip_dirs]
+        if missing_skip:
+            problems.append(
+                f"skip_dirs missing required entries: {', '.join(missing_skip)}"
+            )
     for name, rule in policy.get("tools", {}).items():
         if rule.get("risk") not in ("read", "write"):
             problems.append(f"{name}: risk must be 'read' or 'write'")

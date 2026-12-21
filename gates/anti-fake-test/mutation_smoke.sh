@@ -3,8 +3,8 @@
 #
 # 流程：复制被测目录到临时工作区 -> 先跑未变异基线（必须 rc=0）->
 # 在副本上翻转一处运算符/逻辑 -> 再跑测试，仅当出现 unittest 断言失败
-# （FAILED (failures=N)，且无 errors=）才判定变异被杀死；任何 ImportError/
-# SyntaxError/基础设施错误都判 FAIL，避免“测试没跑起来”被误报为成功。
+# （FAILED (failures=N[, skipped=...][, expected failures=...])，且无 errors=）
+# 才判定变异被杀死；任何 ImportError/SyntaxError/崩溃/基础设施错误都判 FAIL。
 #
 # Usage:
 #   bash mutation_smoke.sh [SRC_DIR] [FILE:OLD:NEW] [TEST_CMD]
@@ -27,6 +27,8 @@ fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+# 禁止写入 .pyc：否则同秒内等长替换会命中旧字节码缓存，导致变异看似存活。
+export PYTHONDONTWRITEBYTECODE=1
 # 复制被测目录，但跳过依赖/缓存目录，避免把 node_modules/.venv 拷进临时工作区。
 (cd "$SRC" && tar --exclude='node_modules' --exclude='.venv' --exclude='__pycache__' --exclude='.git' -cf - .) | tar -C "$WORK" -xf -
 
@@ -64,7 +66,7 @@ if [ "$STATUS" -eq 0 ]; then
 fi
 
 # 只有 unittest 断言失败才视为真正被杀死；errors=/ImportError 属于测试基础设施故障。
-if grep -Eq '^FAILED \(failures=[0-9]+\)$' "$WORK/mutant.log" \
+if grep -Eq '^FAILED \(failures=[0-9]+(, (skipped|expected failures)=[0-9]+)*\)$' "$WORK/mutant.log" \
   && ! grep -q 'errors=' "$WORK/mutant.log"; then
   echo "[OK]   baseline green; mutant killed ($FILE: '$OLD' -> '$NEW')"
   exit 0

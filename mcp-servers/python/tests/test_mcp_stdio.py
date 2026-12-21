@@ -7,6 +7,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import unittest
 from pathlib import Path
 
 PYTHON_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = PYTHON_DIR.parent.parent
 SERVER_SCRIPT = PYTHON_DIR / "server.py"
 POLICY_PATH = PYTHON_DIR.parent / "mcp-tool-policy.json"
 
@@ -566,6 +568,189 @@ class AdversarialWorkspaceTests(unittest.TestCase):
                 self.assertTrue(lines[0].endswith("line 0"), lines[0])
             finally:
                 client.close()
+
+    @staticmethod
+    def _child_pids(parent_pid: int) -> list[int]:
+        """列出直接子进程 PID；用于 S1 孤儿看门狗回归测试。"""
+        result = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        children: list[int] = []
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and int(parts[1]) == parent_pid:
+                children.append(int(parts[0]))
+        return children
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        """判断 PID 是否仍存活（僵尸进程不算存活）。"""
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        state = result.stdout.strip()
+        return bool(state) and not state.startswith("Z")
+
+    def test_search_skips_configured_directories(self) -> None:
+        """S2：策略 skip_dirs 中的依赖/缓存/构建目录不参与搜索。"""
+        for dirname in ("node_modules", ".venv", "__pycache__", "dist", ".git"):
+            directory = self.workspace / dirname
+            directory.mkdir(exist_ok=True)
+            (directory / "hidden.txt").write_text(
+                "SKIPDIR_NEEDLE\n", encoding="utf-8"
+            )
+        (self.workspace / "visible.txt").write_text(
+            "SKIPDIR_NEEDLE\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": "SKIPDIR_NEEDLE", "path": ".", "max_results": 10},
+            )
+            self.assertEqual(found, "visible.txt:1:SKIPDIR_NEEDLE")
+        finally:
+            client.close()
+
+    def test_search_full_repo_without_match_finishes_below_timeout(self) -> None:
+        """S2：对本仓全树（含 node_modules/.venv）无匹配搜索应在超时预算内完成。"""
+        client = StdioMcpClient(
+            [
+                sys.executable,
+                str(SERVER_SCRIPT),
+                "--policy",
+                str(POLICY_PATH),
+                "--workspace",
+                str(REPO_ROOT),
+            ]
+        )
+        try:
+            self.assertIn("result", client.initialize())
+            query = "__no_such_" + "token_7f3a__"
+            started = time.monotonic()
+            _, found = self._call(
+                client,
+                "search_text",
+                {"query": query, "path": ".", "max_results": 5},
+                timeout=10,
+            )
+            elapsed = time.monotonic() - started
+            self.assertEqual(found, "no matches")
+            self.assertLess(elapsed, 4.5)
+        finally:
+            client.close()
+
+    def test_read_and_search_reject_binary_and_non_utf8(self) -> None:
+        """S3：.pyc/NUL 与 latin-1 非 UTF-8 文件应被拒绝/跳过，多字节截断不产生 U+FFFD。"""
+        (self.workspace / "tiny.pyc").write_bytes(
+            b"\x00\x01needle_in_pyc\xff\xfe"
+        )
+        (self.workspace / "latin.txt").write_bytes(
+            b"caf\xe9 needle_latinx\n"
+        )
+        (self.workspace / "multibyte.txt").write_text(
+            "中" * 1000 + "\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        try:
+            _, pyc = self._call(client, "read_file", {"path": "tiny.pyc"})
+            self.assertTrue(pyc.startswith("ERROR:"), pyc)
+            self.assertIn("binary file", pyc)
+            self.assertNotIn("needle_in_pyc", pyc)
+
+            _, latin = self._call(client, "read_file", {"path": "latin.txt"})
+            self.assertTrue(latin.startswith("ERROR:"), latin)
+            self.assertIn("UnicodeDecodeError", latin)
+
+            _, multibyte = self._call(
+                client,
+                "read_file",
+                {"path": "multibyte.txt", "start": 1, "end": 1},
+            )
+            self.assertIn("…[+1002 bytes]", multibyte)
+            self.assertNotIn("\ufffd", multibyte)
+
+            _, found_pyc = self._call(
+                client,
+                "search_text",
+                {"query": "needle_in_pyc", "path": ".", "max_results": 5},
+            )
+            self.assertEqual(found_pyc, "no matches")
+            _, found_latin = self._call(
+                client,
+                "search_text",
+                {"query": "needle_latinx", "path": ".", "max_results": 5},
+            )
+            self.assertEqual(found_latin, "no matches")
+        finally:
+            client.close()
+
+    def test_search_worker_exits_when_server_is_killed(self) -> None:
+        """S1：ReDoS 搜索进行中 SIGKILL server，worker 看门狗须在 3 秒内自杀不留孤儿。"""
+        (self.workspace / "redos.txt").write_text(
+            "a" * 40 + "b\n", encoding="utf-8"
+        )
+        client = self._spawn()
+        child_pids: list[int] = []
+        try:
+            assert client.proc.stdin is not None
+            client.proc.stdin.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 999,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "search_text",
+                            "arguments": {
+                                "query": "(a|aa)+$",
+                                "path": ".",
+                                "max_results": 5,
+                            },
+                        },
+                    }
+                )
+                + "\n"
+            )
+            client.proc.stdin.flush()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not child_pids:
+                child_pids = self._child_pids(client.proc.pid)
+                if not child_pids:
+                    time.sleep(0.05)
+            self.assertTrue(child_pids, "search worker child process did not start")
+            time.sleep(0.3)  # 让 worker 进入回溯并把看门狗装好
+            client.proc.kill()
+            client.proc.wait(timeout=5)
+            deadline = time.monotonic() + 3.0
+            alive = [pid for pid in child_pids if self._pid_alive(pid)]
+            while alive and time.monotonic() < deadline:
+                time.sleep(0.05)
+                alive = [pid for pid in child_pids if self._pid_alive(pid)]
+            self.assertEqual(alive, [], f"orphan search worker still alive: {alive}")
+        finally:
+            for pid in child_pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    continue
+            if client.proc.poll() is None:
+                client.proc.kill()
+                client.proc.wait(timeout=5)
+            for stream in (
+                client.proc.stdin,
+                client.proc.stdout,
+                client.proc.stderr,
+            ):
+                if stream is not None:
+                    stream.close()
 
 
 if __name__ == "__main__":

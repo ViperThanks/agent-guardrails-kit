@@ -2,6 +2,7 @@
   "version": 1,
   "server": "repo-inspector",
   "default_decision": "deny",
+  "skip_dirs": [".git", "node_modules", ".venv", "__pycache__", "dist"],
   "tools": {
     "list_files": {
       "risk": "read",

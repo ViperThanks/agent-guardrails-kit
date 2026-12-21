@@ -64,6 +64,13 @@ class ToolGuardTests(unittest.TestCase):
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.reason, "ok")
 
+    def test_exposes_skip_dirs_from_policy(self) -> None:
+        """策略 skip_dirs 需要被 guard 提供给搜索/列目录工具做剪枝。"""
+        self.assertEqual(
+            self.guard.skip_dirs(),
+            (".git", "node_modules", ".venv", "__pycache__", "dist"),
+        )
+
     def test_exposes_structured_output_caps_from_policy(self) -> None:
         """策略里的 output_cap 必须可被 guard 提供给服务端实际消费。"""
         caps = self.guard.output_cap("read_file")

@@ -11,5 +11,5 @@
     "noUncheckedIndexedAccess": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["guard.ts", "server.ts", "regex_safety.ts", "search_worker.ts", "tests/**/*.ts"]
+  "include": ["guard.ts", "server.ts", "regex_safety.ts", "search_worker.ts", "text_bounds.ts", "tests/**/*.ts"]
 }

@@ -11,8 +11,7 @@
  * Needs: Node 22.18+ (runs TypeScript natively) or `tsc` for older runtimes.
  */
 
-import { createReadStream } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import {
   dirname,
   join,
@@ -21,7 +20,6 @@ import {
   resolve,
   sep,
 } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -31,6 +29,7 @@ import { z } from "zod";
 import { loadPolicy, ToolGuard } from "./guard.ts";
 import { validateSearchQuery } from "./regex_safety.ts";
 import type { SearchJob, SearchWorkerResult } from "./search_worker.ts";
+import { classifyUtf8Buffer, truncateLine, truncateUtf8 } from "./text_bounds.ts";
 
 interface Options {
   policy: string;
@@ -56,7 +55,7 @@ const MAX_SQL_CHARS = 120;
 // 单文件大小上限：超过 2 MB 的文件不整文件读入内存，防止撑爆 server RSS。
 const MAX_FILE_BYTES = 2_000_000;
 // 正则搜索硬超时：超时后终止 worker 线程，避免灾难性回溯阻塞事件循环（毫秒）。
-const SEARCH_TIMEOUT_MS = 2000;
+const SEARCH_TIMEOUT_MS = 5000;
 
 function parseArgs(argv: string[]): Options {
   const options: Options = {
@@ -76,22 +75,6 @@ function parseArgs(argv: string[]): Options {
 
 function text(body: string, isError = false): CallToolResult {
   return { content: [{ type: "text", text: body }], isError };
-}
-
-/** 按 UTF-8 字节上限截断字符串，保证不会切断多字节字符。 */
-function truncateUtf8(value: string, maxBytes: number): string {
-  const buffer = Buffer.from(value, "utf8");
-  if (buffer.length <= maxBytes) return value;
-  return buffer.subarray(0, maxBytes).toString("utf8");
-}
-
-/** 截断超长单行并标记被省略的 UTF-8 字节数，防止压缩产物单行撑爆响应。 */
-function truncateLine(line: string, maxBytes: number): string {
-  const buffer = Buffer.from(line, "utf8");
-  if (buffer.length <= maxBytes) return line;
-  const cut = buffer.subarray(0, maxBytes).toString("utf8");
-  const omitted = buffer.length - Buffer.byteLength(cut, "utf8");
-  return `${cut}…[+${omitted} bytes]`;
 }
 
 /** 按 UTF-8 字节上限拼接多行响应，超限时尽早停止并附加截断标记。 */
@@ -140,33 +123,68 @@ async function resolveConfined(
   }
 }
 
+/** 工作区扫描命中的真实文件：real 用于读取，rel 为回传相对路径，full 保留原始路径。 */
+interface WalkedFile {
+  real: string;
+  rel: string;
+  full: string;
+  size: number;
+}
+
+/**
+ * 递归遍历 baseReal 下的文件：按 skipDirs 剪枝依赖/缓存/构建目录，
+ * 对符号链接做 realpath 围栏校验，并捕获 readdir 错误避免泄露绝对路径。
+ */
+async function walkWorkspace(
+  rootReal: string,
+  baseReal: string,
+  skipDirs: ReadonlySet<string>,
+): Promise<WalkedFile[]> {
+  const files: WalkedFile[] = [];
+  const visit = async (dir: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (skipDirs.has(entry.name)) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await visit(full);
+        continue;
+      }
+      // 符号链接保留为候选，后续 realpath + stat 过滤越界与非普通文件。
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+      const real = await realpath(full).catch(() => null);
+      if (real === null || !isInsideRoot(rootReal, real)) continue;
+      const info = await stat(real).catch(() => null);
+      if (info === null || !info.isFile()) continue;
+      files.push({
+        real,
+        rel: relative(rootReal, full),
+        full,
+        size: info.size,
+      });
+    }
+  };
+  await visit(baseReal);
+  return files;
+}
+
 /** 列出工作区真实路径命中的文件，按 glob 过滤并截断到策略给定的 maxEntries。 */
 async function listFiles(
   rootReal: string,
   glob: string,
   baseRel: string,
   maxEntries: number,
+  skipDirs: ReadonlySet<string>,
 ): Promise<string[] | null> {
   const baseReal = await resolveConfined(rootReal, baseRel);
   if (baseReal === null) return null;
-  const entries = await readdir(baseReal, {
-    recursive: true,
-    withFileTypes: true,
-  });
+  const walked = await walkWorkspace(rootReal, baseReal, skipDirs);
   const matched: string[] = [];
-  for (const entry of entries) {
-    // Symlinks are kept in the candidate set so the realpath check below can keep the
-    // ones that resolve inside the workspace and drop the ones that escape (parity with Python).
-    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-    const full = join(entry.parentPath, entry.name);
-    if (full.split(sep).includes(".git")) continue;
-    const real = await realpath(full).catch(() => null);
-    if (real === null || !isInsideRoot(rootReal, real)) continue;
-    const info = await stat(real).catch(() => null);
-    if (info === null || !info.isFile()) continue;
-    const relFromBase = relative(baseReal, full);
+  for (const file of walked) {
+    const relFromBase = relative(baseReal, file.full);
     if (matchesGlob(relFromBase, glob)) {
-      matched.push(relative(rootReal, full));
+      matched.push(file.rel);
     }
   }
   return matched.sort().slice(0, maxEntries);
@@ -245,7 +263,14 @@ async function main(): Promise<void> {
       const caps = guard.outputCap("list_files");
       const maxEntries = caps.max_entries ?? MAX_LIST;
       const maxBytes = caps.max_bytes ?? MAX_LIST_BYTES;
-      const hits = await listFiles(rootReal, args.glob, args.path, maxEntries);
+      const skipDirs = new Set(guard.skipDirs());
+      const hits = await listFiles(
+        rootReal,
+        args.glob,
+        args.path,
+        maxEntries,
+        skipDirs,
+      );
       if (hits === null) {
         return text(`DENIED [list_files]: path '${args.path}' escapes workspace`, true);
       }
@@ -282,8 +307,8 @@ async function main(): Promise<void> {
       }
       const info = await stat(target).catch(() => null);
       if (info === null || !info.isFile()) {
-        // Directories, FIFOs, sockets and devices: reading a FIFO would block the
-        // tool call forever, so only regular files reach the streaming reader.
+        // 目录、FIFO、socket、设备等非普通文件直接拒绝：
+        // 读取 FIFO 会永久阻塞工具调用，只有普通文件才进入读取流程。
         return text(`ERROR: not a regular file: ${args.path}`, true);
       }
       if (info.size > MAX_FILE_BYTES) {
@@ -294,28 +319,28 @@ async function main(): Promise<void> {
       }
       const limitEnd = Math.min(args.end, maxLines);
       if (limitEnd < args.start) return text("");
-      const selected: string[] = [];
-      let linesSeen = 0;
-      const input = createReadStream(target, { encoding: "utf8" });
-      const rl = createInterface({ input, crlfDelay: Infinity });
+      let buffer: Buffer;
       try {
-        // 流式按行读取到 end 即停，不把整文件读入内存。
-        for await (const raw of rl) {
-          linesSeen += 1;
-          if (linesSeen < args.start) continue;
-          selected.push(truncateLine(raw, maxLineBytes));
-          if (linesSeen >= limitEnd) break;
-        }
+        // 文件已受 2 MB 上限约束：按 Buffer 读入先校验 NUL / UTF-8，再按行切片。
+        buffer = await readFile(target);
       } catch (error) {
         const name = (error as Error).name;
         return text(`ERROR: ${name} reading ${args.path}`, true);
-      } finally {
-        rl.close();
-        input.destroy();
       }
-      if (linesSeen < args.start) {
-        return text(`ERROR: START beyond ${linesSeen} lines`, true);
+      const classification = classifyUtf8Buffer(buffer);
+      if (classification === "binary") {
+        return text(`ERROR: binary file: ${args.path}`, true);
       }
+      if (classification === "invalid") {
+        return text(`ERROR: UnicodeDecodeError reading ${args.path}`, true);
+      }
+      const lines = buffer.toString("utf8").split("\n");
+      if (args.start > lines.length) {
+        return text(`ERROR: START beyond ${lines.length} lines`, true);
+      }
+      const selected = lines
+        .slice(args.start - 1, limitEnd)
+        .map((line) => truncateLine(line, maxLineBytes));
       const numbered = selected.map(
         (line, idx) => `${String(args.start + idx).padStart(5)}  ${line}`,
       );
@@ -362,26 +387,11 @@ async function main(): Promise<void> {
           true,
         );
       }
-      const entries = await readdir(baseReal, {
-        recursive: true,
-        withFileTypes: true,
-      }).catch(() => null);
-      if (entries === null) {
-        return text(`ERROR: cannot list ${args.path}`, true);
-      }
-      const files: Array<{ real: string; rel: string }> = [];
-      for (const entry of entries) {
-        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-        const full = join(entry.parentPath, entry.name);
-        if (full.split(sep).includes(".git")) continue;
-        const real = await realpath(full).catch(() => null);
-        if (real === null || !isInsideRoot(rootReal, real)) continue;
-        const info = await stat(real).catch(() => null);
-        if (info === null || !info.isFile() || info.size > MAX_FILE_BYTES) {
-          continue;
-        }
-        files.push({ real, rel: relative(rootReal, full) });
-      }
+      const skipDirs = new Set(guard.skipDirs());
+      const walked = await walkWorkspace(rootReal, baseReal, skipDirs);
+      const files = walked
+        .filter((file) => file.size <= MAX_FILE_BYTES)
+        .map((file) => ({ real: file.real, rel: file.rel }));
       const result = await runSearch({
         files,
         query: args.query,

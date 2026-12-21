@@ -17,8 +17,10 @@ Run:
 from __future__ import annotations
 
 import argparse
-import multiprocessing
+import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,11 +29,13 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from search_worker import truncate_utf8  # noqa: E402
 from tool_guard import ToolGuard  # noqa: E402
 
 DEFAULT_POLICY_PATH = (
     Path(__file__).resolve().parent.parent / "mcp-tool-policy.json"
 )
+SEARCH_WORKER_PATH = Path(__file__).resolve().parent / "search_worker.py"
 READ_ONLY = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
@@ -59,17 +63,9 @@ MAX_SQL_CHARS = 120
 
 # 单文件大小上限：超过 2 MB 的文件不整文件读入内存，防止撑爆 server RSS。
 MAX_FILE_BYTES = 2_000_000
-# 搜索查询安全阈值：超长表达式/嵌套量词直接拒绝，子进程执行另设硬超时（秒）。
+# 搜索查询安全阈值：超长表达式/嵌套量词直接拒绝，独立 stdlib 子进程硬超时（秒）。
 MAX_QUERY_CHARS = 200
-SEARCH_TIMEOUT_SECONDS = 2.0
-
-
-def _truncate_utf8(value: str, max_bytes: int) -> str:
-    """按 UTF-8 字节上限截断字符串，保证不会切断多字节字符。"""
-    encoded = value.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return value
-    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+SEARCH_TIMEOUT_SECONDS = 5.0
 
 
 def _truncate_line(line: str, max_bytes: int) -> str:
@@ -94,7 +90,7 @@ def _join_with_byte_cap(lines: list[str], max_bytes: int, sep: str = "\n") -> st
             marker = "…[truncated: output byte cap reached]"
             marker_bytes = len(marker.encode("utf-8"))
             if not parts:
-                return _truncate_utf8(line, max_bytes)
+                return truncate_utf8(line, max_bytes)
             if used + sep_bytes + marker_bytes <= max_bytes:
                 parts.append(marker)
             break
@@ -110,12 +106,15 @@ def _has_nested_quantifiers(pattern: str) -> bool:
     in_class = False
     for idx, ch in enumerate(pattern):
         if escaped:
+            # 反斜杠后的下一个字符按字面量处理，跳过转义状态。
             escaped = False
             continue
         if ch == "\\":
+            # 遇到反斜杠进入转义状态，避免把转义括号误判为分组。
             escaped = True
             continue
         if in_class:
+            # 字符类 [...] 内部的括号/量词不构成分组结构，直到 ] 才恢复解析。
             if ch == "]":
                 in_class = False
             continue
@@ -126,11 +125,13 @@ def _has_nested_quantifiers(pattern: str) -> bool:
             stack.append(False)
             continue
         if ch == ")":
+            # 弹栈得到当前分组内部是否含量词；若右括号后紧跟外层量词，说明出现嵌套量词。
             inner = stack.pop() if stack else False
             nxt = pattern[idx + 1] if idx + 1 < len(pattern) else ""
             if inner and nxt in ("+", "*", "{"):
                 return True
             if stack:
+                # 否则把当前分组的量词信息向父分组传播，保证 ((a+))+ 也能被识别。
                 stack[-1] = stack[-1] or inner or nxt in ("+", "*", "{")
             continue
         if ch in ("+", "*", "{") and stack:
@@ -147,50 +148,6 @@ def _validate_search_query(query: str) -> str | None:
     return None
 
 
-def _search_worker(
-    conn,
-    root_str: str,
-    base_str: str,
-    query: str,
-    max_results: int,
-    max_line_bytes: int,
-    max_file_bytes: int,
-) -> None:
-    """在独立子进程中逐行执行正则搜索，结果通过管道回传，父进程超时可强杀。"""
-    try:
-        root = Path(root_str)
-        base = Path(base_str)
-        pattern = re.compile(query)
-        rows: list[str] = []
-        for file in sorted(base.rglob("*")):
-            if not file.is_file() or ".git" in file.parts:
-                continue
-            try:
-                file.resolve().relative_to(root)
-                size = file.stat().st_size
-                if size > max_file_bytes:
-                    continue
-                lines = file.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeDecodeError, ValueError):
-                continue
-            for number, line in enumerate(lines, 1):
-                if pattern.search(line):
-                    rel = file.relative_to(root)
-                    cut = _truncate_utf8(line, max_line_bytes)
-                    rows.append(f"{rel}:{number}:{cut}")
-                    if len(rows) >= max_results:
-                        conn.send(("ok", rows))
-                        return
-        conn.send(("ok", rows))
-    except Exception as exc:  # noqa: BLE001 - 子进程必须把失败原因回传父进程
-        try:
-            conn.send(("error", f"{exc.__class__.__name__}: {exc}"))
-        except Exception:  # noqa: BLE001 - 管道已关闭时无需再上报
-            pass
-    finally:
-        conn.close()
-
-
 def _run_search(
     root: Path,
     base: Path,
@@ -198,44 +155,53 @@ def _run_search(
     max_results: int,
     max_line_bytes: int,
     max_file_bytes: int,
+    skip_dirs: tuple[str, ...],
 ) -> tuple[bool, list[str] | str]:
-    """启动带硬超时的搜索子进程；返回 (是否成功, 结果行或错误文本)。"""
-    ctx = multiprocessing.get_context("spawn")
-    parent_conn, child_conn = ctx.Pipe(duplex=False)
-    proc = ctx.Process(
-        target=_search_worker,
-        args=(
-            child_conn,
-            str(root),
-            str(base),
-            query,
-            max_results,
-            max_line_bytes,
-            max_file_bytes,
-        ),
-        daemon=True,
+    """用 stdlib-only 独立脚本执行搜索；5 秒硬超时，失败/超时返回错误文本。"""
+    payload = json.dumps(
+        {
+            "root": str(root),
+            "base": str(base),
+            "query": query,
+            "max_results": max_results,
+            "max_line_bytes": max_line_bytes,
+            "max_file_bytes": max_file_bytes,
+            "skip_dirs": list(skip_dirs),
+            "parent_pid": os.getpid(),
+            "timeout_seconds": SEARCH_TIMEOUT_SECONDS,
+        }
     )
-    proc.start()
-    child_conn.close()
+    proc = subprocess.Popen(
+        [sys.executable, str(SEARCH_WORKER_PATH)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
     try:
-        if not parent_conn.poll(SEARCH_TIMEOUT_SECONDS):
-            return False, f"search timed out after {SEARCH_TIMEOUT_SECONDS:g}s"
         try:
-            status, payload = parent_conn.recv()
-        except EOFError:
-            return False, "search worker exited without a result"
-        if status == "ok":
-            return True, payload
-        return False, str(payload)
-    finally:
-        parent_conn.close()
-        proc.join(timeout=0.5)
-        if proc.is_alive():
-            proc.terminate()
-            proc.join(timeout=1.0)
-        if proc.is_alive():
+            stdout, _ = proc.communicate(payload, timeout=SEARCH_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
             proc.kill()
-            proc.join()
+            proc.communicate()
+            return False, f"search timed out after {SEARCH_TIMEOUT_SECONDS:g}s"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if proc.returncode != 0:
+        return False, f"search worker exited with code {proc.returncode}"
+    if not stdout.strip():
+        return False, "search worker exited without a result"
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError:
+        return False, "search worker returned invalid JSON"
+    if not isinstance(data, dict) or not data.get("ok"):
+        error = data.get("error") if isinstance(data, dict) else None
+        return False, str(error or "search failed")
+    rows = data.get("rows")
+    return True, rows if isinstance(rows, list) else []
 
 
 def _resolve_confined(workspace: Path, rel_path: str) -> Path:
@@ -269,19 +235,20 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
         caps = guard.output_cap("list_files")
         max_entries = int(caps.get("max_entries", MAX_LIST_ENTRIES))
         max_bytes = int(caps.get("max_bytes", MAX_LIST_BYTES))
+        skip_dir_set = set(guard.skip_dirs())
         base = _resolve_confined(root, path)
         if not base.exists():
             return f"ERROR: path does not exist: {path}"
-        hits = sorted(
-            p
-            for p in base.glob(glob)
-            if p.is_file() and ".git" not in p.parts
-        )
+        hits = sorted(p for p in base.glob(glob) if p.is_file())
         confined = []
         for entry in hits:
             try:
+                rel = entry.relative_to(root)
+                # 跳过策略配置的依赖/缓存/构建目录与 .git，保持输出聚焦仓库源码。
+                if any(part in skip_dir_set for part in rel.parts):
+                    continue
                 entry.resolve().relative_to(root)
-                confined.append(str(entry.relative_to(root)))
+                confined.append(str(rel))
             except ValueError:
                 continue
         listing = confined[:max_entries]
@@ -300,8 +267,8 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
         max_bytes = int(caps.get("max_bytes", MAX_READ_BYTES))
         target = _resolve_confined(root, path)
         if not target.is_file():
-            # Directories, FIFOs, sockets and devices: reading a FIFO would block the
-            # tool call forever, so only regular files reach the streaming reader.
+            # 目录、FIFO、socket、设备等非普通文件直接拒绝：
+            # 读取 FIFO 会永久阻塞工具调用，只有普通文件才进入流式读取。
             return f"ERROR: not a regular file: {path}"
         try:
             size = target.stat().st_size
@@ -315,10 +282,17 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
         selected: list[str] = []
         lines_seen = 0
         try:
-            # 流式按行读取到 end 即停，不把整文件读进内存。
-            with target.open("r", encoding="utf-8") as handle:
-                for number, raw in enumerate(handle, 1):
+            # 流式按行读取到 end 即停，不把整文件读进内存；先按字节检查 NUL，
+            # 再做严格 UTF-8 解码，保证 binary/invalid 的判定顺序与 TypeScript 端一致。
+            with target.open("rb") as handle:
+                for number, raw_bytes in enumerate(handle, 1):
                     lines_seen = number
+                    if b"\x00" in raw_bytes:
+                        return f"ERROR: binary file: {path}"
+                    try:
+                        raw = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return f"ERROR: UnicodeDecodeError reading {path}"
                     if number < start:
                         continue
                     selected.append(
@@ -326,7 +300,7 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
                     )
                     if number >= limit_end:
                         break
-        except (OSError, UnicodeDecodeError) as exc:
+        except OSError as exc:
             return f"ERROR: {exc.__class__.__name__} reading {path}"
         if lines_seen < start:
             return f"ERROR: START={start} beyond {lines_seen} lines"
@@ -366,6 +340,7 @@ def build_server(guard: ToolGuard, workspace: Path) -> FastMCP:
             min(max_results, cap_results),
             max_line_bytes,
             MAX_FILE_BYTES,
+            guard.skip_dirs(),
         )
         if not ok:
             return f"ERROR: {payload}"

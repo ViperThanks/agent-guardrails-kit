@@ -30,6 +30,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Python `search_text` worker moved to stdlib-only `mcp-servers/python/search_worker.py`
+  (no `mcp` SDK import in child; timeout raised to 5 s) and installs a periodic
+  `SIGALRM` watchdog so a worker cannot become an orphan CPU burner when the
+  server is killed; traversal now prunes the policy `skip_dirs`
+  (`[".git", "node_modules", ".venv", "__pycache__", "dist"]`), registered and
+  validated by `policy_check.py`, and mirrored on the TypeScript side.
+- TypeScript `read_file` / `search_text` now classify raw `Buffer` input and
+  refuse/skip binary (NUL) or non-UTF-8 files in parity with Python; byte
+  truncation drops incomplete multibyte tails instead of emitting U+FFFD, and
+  `list_files` no longer leaks absolute paths on `ENOTDIR`.
+- `mutation_smoke.sh` accepts genuine unittest failures with `skipped` /
+  `expected failures` annotations, and regression tests lock crash (exit without
+  summary) and skipped-suite kill branches; mutation runs disable `.pyc`
+  bytecode caching so equal-length edits cannot hit stale bytecode.
 - MCP `read_file` (Python & TypeScript) now rejects files over 2 MB before
   reading, streams lines only up to `end`, truncates oversized single lines
   (2,000 bytes + omitted-byte marker), and enforces a 64 KiB response byte cap;

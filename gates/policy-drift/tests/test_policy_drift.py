@@ -145,6 +145,33 @@ class PolicyDriftTests(unittest.TestCase):
             joined,
         )
 
+    def test_policy_registers_skip_dirs_and_rejects_invalid_values(self) -> None:
+        """策略必须登记 skip_dirs 剪枝目录，policy_check 校验其结构与默认条目。"""
+        policy_path = REPO_ROOT / "mcp-servers" / "mcp-tool-policy.json"
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            policy["skip_dirs"],
+            [".git", "node_modules", ".venv", "__pycache__", "dist"],
+        )
+        missing_field = json.loads(json.dumps(policy))
+        del missing_field["skip_dirs"]
+        self.assertIn(
+            "skip_dirs must be a list of non-empty directory names",
+            "\n".join(policy_check.check_policy(missing_field)),
+        )
+        missing_entry = json.loads(json.dumps(policy))
+        missing_entry["skip_dirs"] = [".git", ".venv", "__pycache__", "dist"]
+        self.assertIn(
+            "skip_dirs missing required entries: node_modules",
+            "\n".join(policy_check.check_policy(missing_entry)),
+        )
+        unknown_key = json.loads(json.dumps(policy))
+        unknown_key["skip_dir"] = [".git"]
+        self.assertIn(
+            "unknown top-level policy key: skip_dir",
+            "\n".join(policy_check.check_policy(unknown_key)),
+        )
+
     def test_gwt_requires_whole_words_and_missing_ac_is_caught(self) -> None:
         """GWT 判定必须整词匹配，避免 whenever/strengthen 子串绕过负例。"""
         self.assertFalse(

@@ -29,6 +29,7 @@ TO_EQUAL_ANY = "toEqual(" + "expect.any("
 CATCH_EMPTY = "catch " + "{}"
 TS_IGNORE = "@ts-" + "ignore"
 ONLY_FIX = "remove " + ".on" + "ly(); the whole suite must run"
+UNITTEST_SKIP_DECORATOR = "@" + "unittest." + "skip"
 
 
 class AntiFakeTestSuite(unittest.TestCase):
@@ -206,6 +207,44 @@ class AntiFakeTestSuite(unittest.TestCase):
             self.assertIn(
                 "without an assertion failure", syntax_error.stdout
             )
+
+            crash = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    str(src),
+                    "calc.py:return a + b:import os; os._exit(3)",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(crash.returncode, 0)
+            self.assertIn("without an assertion failure", crash.stdout)
+
+            (src / "calc_test.py").write_text(
+                "import unittest\n"
+                "from calc import add\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+                "    def test_add_again(self):\n"
+                "        self.assertEqual(add(4, 5), 9)\n"
+                f"    {UNITTEST_SKIP_DECORATOR}(\"intentional skip\")\n"
+                "    def test_skipped(self):\n"
+                "        self.assertEqual(len(\"ab\"), 2)\n",
+                encoding="utf-8",
+            )
+            skipped_kill = subprocess.run(
+                ["bash", str(script), str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                skipped_kill.returncode, 0, skipped_kill.stdout + skipped_kill.stderr
+            )
+            self.assertIn("mutant killed", skipped_kill.stdout)
 
             (src / "calc_test.py").write_text(
                 "import nonexistent_module_xyz\n"

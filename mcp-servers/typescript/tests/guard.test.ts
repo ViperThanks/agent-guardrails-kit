@@ -64,6 +64,18 @@ describe("ToolGuard (TypeScript)", () => {
     assert.deepEqual(guard.outputCap("run_sql"), { max_chars: 120 });
   });
 
+  it("exposes skip_dirs from the loaded policy", () => {
+    // 策略 skip_dirs 必须能被服务端读取用于搜索/列目录剪枝。
+    const guard = new ToolGuard(loadPolicy(POLICY_PATH));
+    assert.deepEqual(guard.skipDirs(), [
+      ".git",
+      "node_modules",
+      ".venv",
+      "__pycache__",
+      "dist",
+    ]);
+  });
+
   it("rejects unsafe search queries before regex execution", () => {
     // 嵌套量词与超长查询必须在进入 RegExp 前拒绝，避免 ReDoS。
     for (const query of ["(a+)+$", "(a*)*", "((a)+)+", "(.*)*"]) {

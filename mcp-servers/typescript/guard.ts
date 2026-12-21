@@ -29,11 +29,20 @@ export interface Policy {
   readonly version?: number;
   readonly server: string;
   readonly default_decision: string;
+  readonly skip_dirs?: readonly string[];
   readonly tools: Readonly<Record<string, ToolRule>>;
 }
 
 const PATH_KEYS = new Set(["path", "root", "file", "directory"]);
 const SAFE_SEGMENT = /^[A-Za-z0-9._ -]+$/;
+/** 策略未提供 skip_dirs 时的默认剪枝目录（与 Python 端保持一致）。 */
+export const DEFAULT_SKIP_DIRS = [
+  ".git",
+  "node_modules",
+  ".venv",
+  "__pycache__",
+  "dist",
+] as const;
 
 /** 读取策略文件并校验默认拒绝与工具非空，防止加载到宽松/空策略。 */
 export function loadPolicy(file: string): Policy {
@@ -88,6 +97,7 @@ export class ToolGuard {
   private readonly approved: Set<string>;
   private readonly clock: () => number;
   private readonly callLog = new Map<string, number[]>();
+  private readonly skipDirList: readonly string[];
 
   constructor(
     policy: Policy,
@@ -103,6 +113,19 @@ export class ToolGuard {
     this.policy = policy;
     this.approved = new Set(approved);
     this.clock = clock;
+    const skipDirs = policy.skip_dirs ?? DEFAULT_SKIP_DIRS;
+    if (
+      !Array.isArray(skipDirs) ||
+      skipDirs.some((item) => typeof item !== "string" || item.length === 0)
+    ) {
+      throw new Error("policy skip_dirs must be a list of non-empty directory names");
+    }
+    this.skipDirList = [...skipDirs];
+  }
+
+  /** 返回策略声明的遍历剪枝目录，供搜索/列目录工具跳过依赖与构建产物。 */
+  skipDirs(): readonly string[] {
+    return this.skipDirList;
   }
 
   /** 返回策略中某工具的结构化输出上限，供服务端实际消费（缺失时返回空对象）。 */

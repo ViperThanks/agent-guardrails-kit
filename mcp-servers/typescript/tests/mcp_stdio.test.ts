@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = resolve(HERE, "..", "server.ts");
 const POLICY_PATH = resolve(HERE, "..", "..", "mcp-tool-policy.json");
+const REPO_ROOT = resolve(HERE, "..", "..", "..");
 
 interface JsonRpcMessage {
   id?: number;
@@ -472,7 +473,7 @@ describe("TypeScript MCP server adversarial workspace cases", () => {
     const sparseFd = openSync(join(workspace, "sparse.txt"), "w");
     ftruncateSync(sparseFd, 100_000_000);
     closeSync(sparseFd);
-    writeFileSync(join(workspace, "redos.txt"), `${"a".repeat(40)}b\n`, "utf8");
+    writeFileSync(join(workspace, "redos.txt"), `${"a".repeat(60)}b\n`, "utf8");
 
     const reader = new StdioClient([
       "--policy",
@@ -582,6 +583,124 @@ describe("TypeScript MCP server adversarial workspace cases", () => {
       const lines = page.text.split("\n");
       assert.equal(lines.length, 2);
       assert.ok(lines[0]?.endsWith("line 0"), lines[0]);
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // S2：skip_dirs 剪枝依赖/缓存/构建目录；本仓全树无匹配搜索须在 5 秒预算内完成。
+  it("skips configured directories and searches the full repo below timeout", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-skip-"));
+    for (const dirname of ["node_modules", ".venv", "__pycache__", "dist", ".git"]) {
+      mkdirSync(join(workspace, dirname));
+      writeFileSync(join(workspace, dirname, "hidden.txt"), "SKIPDIR_NEEDLE\n", "utf8");
+    }
+    writeFileSync(join(workspace, "visible.txt"), "SKIPDIR_NEEDLE\n", "utf8");
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      const found = await call(reader, "search_text", {
+        query: "SKIPDIR_NEEDLE",
+        path: ".",
+        max_results: 10,
+      });
+      assert.equal(found.isError, false);
+      assert.equal(found.text, "visible.txt:1:SKIPDIR_NEEDLE");
+    } finally {
+      reader.close();
+      rmSync(workspace, { recursive: true, force: true });
+    }
+
+    const repoClient = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      REPO_ROOT,
+    ]);
+    try {
+      await repoClient.initialize();
+      const query = "__no_such_" + "token_7f3a__";
+      const started = Date.now();
+      const resp = await repoClient.request(
+        "tools/call",
+        {
+          name: "search_text",
+          arguments: { query, path: ".", max_results: 5 },
+        },
+        10_000,
+      );
+      const foundText = resp.result?.content?.[0]?.text ?? "";
+      assert.equal(Boolean(resp.result?.isError), false);
+      assert.equal(foundText, "no matches");
+      assert.ok(Date.now() - started < 4500, `full repo search took too long: ${Date.now() - started}ms`);
+    } finally {
+      repoClient.close();
+    }
+  });
+
+  // S3：二进制/非法 UTF-8 与 Python 同口径拒绝/跳过；多字节截断不产生 U+FFFD；list_files 不泄露绝对路径。
+  it("refuses binary and non-UTF-8 files and truncates multibyte lines without replacement chars", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "agk-ts-binary-"));
+    writeFileSync(
+      join(workspace, "tiny.pyc"),
+      Buffer.from([0, 1, ...Buffer.from("needle_in_pyc"), 0xff, 0xfe]),
+    );
+    writeFileSync(
+      join(workspace, "latin.txt"),
+      Buffer.from([...Buffer.from("caf"), 0xe9, ...Buffer.from(" needle_latinx\n")]),
+    );
+    writeFileSync(
+      join(workspace, "multibyte.txt"),
+      `${"中".repeat(1000)}\n`,
+      "utf8",
+    );
+    const reader = new StdioClient([
+      "--policy",
+      POLICY_PATH,
+      "--workspace",
+      workspace,
+    ]);
+    try {
+      await reader.initialize();
+      const pyc = await call(reader, "read_file", { path: "tiny.pyc" });
+      assert.equal(pyc.isError, true);
+      assert.ok(pyc.text.includes("binary file"), pyc.text);
+      assert.equal(pyc.text.includes("needle_in_pyc"), false);
+
+      const latin = await call(reader, "read_file", { path: "latin.txt" });
+      assert.equal(latin.isError, true);
+      assert.ok(latin.text.includes("UnicodeDecodeError"), latin.text);
+
+      const multibyte = await call(reader, "read_file", {
+        path: "multibyte.txt",
+        start: 1,
+        end: 1,
+      });
+      assert.ok(multibyte.text.includes("…[+1002 bytes]"), multibyte.text.slice(0, 80));
+      assert.equal(multibyte.text.includes("\ufffd"), false);
+
+      const foundPyc = await call(reader, "search_text", {
+        query: "needle_in_pyc",
+        path: ".",
+        max_results: 5,
+      });
+      assert.equal(foundPyc.text, "no matches");
+      const foundLatin = await call(reader, "search_text", {
+        query: "needle_latinx",
+        path: ".",
+        max_results: 5,
+      });
+      assert.equal(foundLatin.text, "no matches");
+
+      const fileList = await call(reader, "list_files", { path: "multibyte.txt" });
+      assert.equal(fileList.text, "no files");
+      assert.equal(fileList.text.includes(workspace), false);
     } finally {
       reader.close();
       rmSync(workspace, { recursive: true, force: true });

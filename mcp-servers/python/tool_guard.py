@@ -29,6 +29,8 @@ from pathlib import Path, PurePosixPath
 PATH_KEYS = ("path", "root", "file", "directory")
 # 路径段白名单：这里必须用 fullmatch，避免 Python 的 `$` 放行以换行结尾的路径段。
 SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._ -]+$")
+# 策略未提供 skip_dirs 时的默认剪枝目录（依赖/缓存/构建产物）。
+DEFAULT_SKIP_DIRS = (".git", "node_modules", ".venv", "__pycache__", "dist")
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,12 @@ class ToolGuard:
         self.tools = policy.get("tools", {})
         if not self.tools:
             raise ValueError("policy declares no tools")
+        skip_dirs = policy.get("skip_dirs", list(DEFAULT_SKIP_DIRS))
+        if not isinstance(skip_dirs, list) or not all(
+            isinstance(item, str) and item for item in skip_dirs
+        ):
+            raise ValueError("skip_dirs must be a list of non-empty directory names")
+        self._skip_dirs = tuple(skip_dirs)
         self.approved = set(approved or ())
         self._clock = clock
         self._call_log: dict[str, deque[float]] = {}
@@ -86,6 +94,10 @@ class ToolGuard:
             if isinstance(value, int) and not isinstance(value, bool):
                 result[str(key)] = value
         return result
+
+    def skip_dirs(self) -> tuple[str, ...]:
+        """返回策略声明的遍历剪枝目录，供搜索/列目录工具跳过依赖与构建产物。"""
+        return self._skip_dirs
 
     def decide(self, tool: str, args: dict) -> Decision:
         """按策略顺序校验工具调用：未声明工具、多余参数、审批、数值边界、路径围栏、限流。"""

@@ -1,4 +1,4 @@
-// Fails anti_fake_test.py: only the it.skip rule trips.
+// 负例：只应触发 anti_fake_test.py 的跳过规则。
 import { describe, expect, it } from "vitest";
 
 describe("export", () => {

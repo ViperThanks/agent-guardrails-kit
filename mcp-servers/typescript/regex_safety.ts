@@ -17,14 +17,17 @@ export function hasNestedQuantifiers(pattern: string): boolean {
   for (let idx = 0; idx < pattern.length; idx += 1) {
     const ch = pattern[idx];
     if (escaped) {
+      // 反斜杠后的下一个字符按字面量处理，跳过转义状态。
       escaped = false;
       continue;
     }
     if (ch === "\\") {
+      // 遇到反斜杠进入转义状态，避免把转义括号误判为分组。
       escaped = true;
       continue;
     }
     if (inClass) {
+      // 字符类 [...] 内部的括号/量词不构成分组结构，直到 ] 才恢复解析。
       if (ch === "]") inClass = false;
       continue;
     }
@@ -37,12 +40,14 @@ export function hasNestedQuantifiers(pattern: string): boolean {
       continue;
     }
     if (ch === ")") {
+      // 弹栈得到当前分组内部是否含量词；若右括号后紧跟外层量词，说明出现嵌套量词。
       const inner = stack.pop() ?? false;
       const next = idx + 1 < pattern.length ? pattern[idx + 1] : "";
       if (inner && (next === "+" || next === "*" || next === "{")) {
         return true;
       }
       if (stack.length > 0) {
+        // 否则把当前分组的量词信息向父分组传播，保证 ((a+))+ 也能被识别。
         stack[stack.length - 1] =
           (stack[stack.length - 1] ?? false) ||
           inner ||

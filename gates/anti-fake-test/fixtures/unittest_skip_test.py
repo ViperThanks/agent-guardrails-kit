@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fails anti_fake_test.py: only the unittest.skip decorator rule trips."""
+"""负例：只应触发 anti_fake_test.py 的 unittest.skip 装饰器规则。"""
 
 import unittest
 

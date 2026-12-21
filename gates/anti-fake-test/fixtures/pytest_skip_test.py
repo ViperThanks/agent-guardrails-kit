@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fails anti_fake_test.py: only the pytest.skip rule trips."""
+"""负例：只应触发 anti_fake_test.py 的 pytest.skip 规则。"""
 
 import pytest
 
