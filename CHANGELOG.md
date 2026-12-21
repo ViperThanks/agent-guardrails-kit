@@ -19,8 +19,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bug reports and feature requests, and `.github/pull_request_template.md`.
 - README quickstart calibrated to copy-pasteable install / run / test commands.
 
+### Changed
+
+- `mcp-servers/mcp-tool-policy.json`: `output_cap` is now a structured object
+  (`max_lines`/`max_line_bytes`/`max_bytes`, `max_entries`, `max_results`,
+  `max_chars`) consumed at runtime by both MCP servers; `policy_check.py`
+  enforces policy values equal the source constants.
+- TypeScript MCP server dependencies: upgraded `zod` to `^4.6.6` (0 known
+  vulnerabilities) and enabled `npm audit --audit-level=high` in `ci.yml`.
+
 ### Fixed
 
+- MCP `read_file` (Python & TypeScript) now rejects files over 2 MB before
+  reading, streams lines only up to `end`, truncates oversized single lines
+  (2,000 bytes + omitted-byte marker), and enforces a 64 KiB response byte cap;
+  `search_text` skips oversized files.
+- MCP `search_text` (Python & TypeScript) rejects queries over 200 characters
+  and nested-quantifier regexes, and runs matching in a killable subprocess /
+  worker thread with a hard 2 s timeout, keeping the stdio event loop responsive.
+- Gates `anti_fake_test.py`, `lint_rules.py`, `context_budget.py` (plus
+  `policy_check.py` / `verify_spec.py`) now fail closed with exit code 2 on
+  missing paths and zero-file scans (unless `--allow-empty`), and print
+  `scanned N files`.
+- `mutation_smoke.sh` now requires a green baseline and only counts unittest
+  assertion failures (`FAILED (failures=N)`) as killed mutants; baseline or
+  infrastructure errors fail the gate. `verify_all.py` adds three mutations
+  against repository ToolGuard / anti-fake-test suites.
+- `context_budget.py` reports files over 2 MB as failures instead of silently
+  dropping them, counts/reports skipped binary files, and supports
+  `--fail-on-skipped`.
+- Gate negative tests now assert exact finding text (pattern + line) with
+  single-rule fixtures for `it.skip`, `pytest.skip`, `@unittest.skip`, `.only`,
+  and `gwt_ok` now requires whole words so `whenever`/`strengthen` cannot pass.
 - MCP servers (post-`v0.1.0`, commit `756590c`): Python `ToolGuard` now rejects
   path segments terminated by a newline (uses fullmatch); both servers refuse
   non-regular files such as FIFOs instead of blocking on read; TypeScript
